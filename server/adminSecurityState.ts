@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 export interface AdminSecurityState {
@@ -17,8 +18,11 @@ export interface AdminSecurityState {
 
 const DEFAULT_INITIAL_OWNER_EMAIL = 'ducanado.soberano.de.unifexia@gmail.com';
 const STATE_FILE_PATH = path.resolve(process.cwd(), '.unifexia-admin-security.json');
+const TMP_STATE_FILE_PATH = path.join(os.tmpdir(), '.unifexia-admin-security.json');
 const MAX_RECOVERY_ATTEMPTS = 5;
 const RECOVERY_COOLDOWN_MS = 15 * 60 * 1000;
+
+let memoryFallbackState: AdminSecurityState | null = null;
 
 function createDefaultState(): AdminSecurityState {
   return {
@@ -64,19 +68,21 @@ export function verifyBootstrapSecretIfConfigured(candidateSecret: string): bool
 }
 
 export function readAdminSecurityState(): AdminSecurityState {
-  try {
-    if (!fs.existsSync(STATE_FILE_PATH)) {
-      return createDefaultState();
+  for (const candidatePath of [STATE_FILE_PATH, TMP_STATE_FILE_PATH]) {
+    try {
+      if (fs.existsSync(candidatePath)) {
+        const raw = fs.readFileSync(candidatePath, 'utf-8');
+        const parsed = JSON.parse(raw) as Partial<AdminSecurityState>;
+        return {
+          ...createDefaultState(),
+          ...parsed,
+        };
+      }
+    } catch {
+      // Continuar con respaldo en /tmp o memoria
     }
-    const raw = fs.readFileSync(STATE_FILE_PATH, 'utf-8');
-    const parsed = JSON.parse(raw) as Partial<AdminSecurityState>;
-    return {
-      ...createDefaultState(),
-      ...parsed,
-    };
-  } catch {
-    return createDefaultState();
   }
+  return memoryFallbackState ? { ...memoryFallbackState } : createDefaultState();
 }
 
 export function writeAdminSecurityState(next: AdminSecurityState): void {
@@ -84,10 +90,29 @@ export function writeAdminSecurityState(next: AdminSecurityState): void {
     ...next,
     updatedAtISO: new Date().toISOString(),
   };
-  fs.writeFileSync(STATE_FILE_PATH, JSON.stringify(payload, null, 2), {
-    encoding: 'utf-8',
-    mode: 0o600,
-  });
+  memoryFallbackState = payload;
+
+  try {
+    fs.writeFileSync(STATE_FILE_PATH, JSON.stringify(payload, null, 2), {
+      encoding: 'utf-8',
+      mode: 0o600,
+    });
+    return;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== 'EROFS' && code !== 'EACCES' && code !== 'EPERM') {
+      throw err;
+    }
+  }
+
+  try {
+    fs.writeFileSync(TMP_STATE_FILE_PATH, JSON.stringify(payload, null, 2), {
+      encoding: 'utf-8',
+      mode: 0o600,
+    });
+  } catch {
+    // En entornos serverless restringidos permanece respaldado en memoryFallbackState
+  }
 }
 
 function hashSecretScrypt(secret: string, saltHex?: string): { salt: string; hash: string } {

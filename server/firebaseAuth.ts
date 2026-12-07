@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { NextFunction, Request, Response } from 'express';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
@@ -101,7 +102,16 @@ export function loadFirebaseAppletConfig(): FirebaseAppletConfig {
   if (cachedConfig) {
     return cachedConfig;
   }
-  const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(process.cwd(), 'firebase-applet-config.json'),
+    path.resolve(currentDir, '../firebase-applet-config.json'),
+    path.resolve(currentDir, '../../firebase-applet-config.json'),
+  ];
+  const configPath = candidates.find((p) => fs.existsSync(p));
+  if (!configPath) {
+    throw new Error('No se encontró firebase-applet-config.json en el entorno de ejecución.');
+  }
   const raw = fs.readFileSync(configPath, 'utf-8');
   cachedConfig = JSON.parse(raw) as FirebaseAppletConfig;
   return cachedConfig;
