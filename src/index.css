@@ -1,0 +1,144 @@
+@import "tailwindcss";
+
+/*
+ * Sistema de Diseño Institucional — Portal Institucional Oficial de Unifexia
+ * Inspirado en la Bandera Nacional y el Escudo Oficial de Unifexia:
+ *   - Azul (predominante): justicia, ayuda humanitaria y derechos
+ *   - Blanco: paz (superficies luminosas y alta legibilidad)
+ *   - Verde (complementario): proyección y protección ambiental
+ *   - Oro (selectivo): monarquía y riqueza de corazón
+ */
+:root {
+  --unifexia-canvas: #f4f7fb;
+  --unifexia-surface: #ffffff;
+  --unifexia-surface-muted: #edf2f8;
+  --unifexia-border: #d5dfec;
+  --unifexia-ink: #0b1c33;
+  --unifexia-ink-muted: #465870;
+
+  --unifexia-navy-deep: #091d3a;
+  --unifexia-royal: #0f3163;
+  --unifexia-accent: #133b74;
+  --unifexia-accent-hover: #0c2852;
+  --unifexia-accent-soft: #e6effa;
+  --unifexia-accent-ink: #ffffff;
+
+  --unifexia-green: #165b3d;
+  --unifexia-green-hover: #10442d;
+  --unifexia-green-soft: #eaf5ef;
+
+  --unifexia-gold: #8a6719;
+  --unifexia-gold-trim: #c6a24c;
+  --unifexia-gold-border: #dec98f;
+  --unifexia-bronze: var(--unifexia-gold);
+
+  --unifexia-danger: #991b1b;
+}
+
+@theme {
+  --color-canvas: var(--unifexia-canvas);
+  --color-surface: var(--unifexia-surface);
+  --color-surface-muted: var(--unifexia-surface-muted);
+  --color-hairline: var(--unifexia-border);
+  --color-ink: var(--unifexia-ink);
+  --color-ink-muted: var(--unifexia-ink-muted);
+
+  --color-navy-deep: var(--unifexia-navy-deep);
+  --color-royal: var(--unifexia-royal);
+  --color-accent: var(--unifexia-accent);
+  --color-accent-hover: var(--unifexia-accent-hover);
+  --color-accent-soft: var(--unifexia-accent-soft);
+  --color-accent-ink: var(--unifexia-accent-ink);
+
+  --color-green: var(--unifexia-green);
+  --color-green-hover: var(--unifexia-green-hover);
+  --color-green-soft: var(--unifexia-green-soft);
+
+  --color-gold: var(--unifexia-gold);
+  --color-gold-trim: var(--unifexia-gold-trim);
+  --color-gold-border: var(--unifexia-gold-border);
+  --color-bronze: var(--unifexia-bronze);
+
+  --color-danger: var(--unifexia-danger);
+
+  --font-serif: "Cormorant Garamond", Georgia, "Times New Roman", serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html,
+  body {
+    max-width: 100%;
+    overflow-x: clip;
+  }
+
+  html {
+    background-color: var(--unifexia-canvas);
+    color: var(--unifexia-ink);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    overflow-wrap: break-word;
+  }
+
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
+    overflow-wrap: break-word;
+  }
+
+  button,
+  a,
+  input,
+  select,
+  textarea {
+    transition-duration: 160ms;
+    transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--unifexia-accent);
+    outline-offset: 2px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}
+
+.bg-sovereign-blue {
+  background: linear-gradient(
+    135deg,
+    var(--unifexia-navy-deep) 0%,
+    var(--unifexia-royal) 58%,
+    var(--unifexia-accent) 100%
+  );
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  .print-document-sheet {
+    border: none !important;
+    box-shadow: none !important;
+    padding: 0 !important;
+  }
+}

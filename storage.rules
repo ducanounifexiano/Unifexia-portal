@@ -1,0 +1,69 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Denegación global por defecto
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    function isVerified() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isSafeDocumentOrMedia() {
+      return request.resource.size <= 15 * 1024 * 1024
+        && (
+          request.resource.contentType == 'application/pdf' ||
+          request.resource.contentType == 'image/png' ||
+          request.resource.contentType == 'image/jpeg' ||
+          request.resource.contentType == 'image/webp'
+        );
+    }
+
+    // Documentos institucionales públicos designados intencionalmente (Constitución, Leyes, Periódico, Plantillas)
+    match /public/institutional/{allFiles=**} {
+      allow read: if true;
+      allow write: if isVerified() && isSafeDocumentOrMedia();
+    }
+
+    match /public/newspaper/{fileName} {
+      allow read: if true;
+      allow write: if isVerified() && isSafeDocumentOrMedia();
+    }
+
+    match /public/laws/{fileName} {
+      allow read: if true;
+      allow write: if isVerified() && isSafeDocumentOrMedia();
+    }
+
+    // Centro de Firmas y Sellos: originales y PNG transparentes (lectura controlada a usuarios verificados; emisión embebe snapshot inmutable)
+    match /restricted/centro-firmas-sellos/{assetFolder}/{fileName} {
+      allow read: if isVerified();
+      allow write: if isVerified() && isSafeDocumentOrMedia();
+    }
+
+    // Archivos privados de solicitantes y usuarios (aislados por UID)
+    match /private/users/{userId}/{fileName} {
+      allow read: if isVerified() && request.auth.uid == userId;
+      allow write: if isVerified() && request.auth.uid == userId && isSafeDocumentOrMedia();
+    }
+
+    // Documentos oficiales emitidos (lectura restringida al propietario o vía custodia administrativa)
+    match /private/issued/{ownerUid}/{fileName} {
+      allow read: if isVerified() && request.auth.uid == ownerUid;
+      allow write: if isVerified() && isSafeDocumentOrMedia();
+    }
+
+    // Documentos Institucionales no publicados o restringidos (nunca accesibles sin autenticación verificada)
+    match /private/institutional/{docId}/{fileName} {
+      allow read: if isVerified();
+      allow write: if isVerified() && isSafeDocumentOrMedia();
+    }
+
+    // Adjuntos de comunicados reservados o exclusivos de Mi Espacio (nunca públicos sin autenticación verificada)
+    match /private/communications/{commId}/{fileName} {
+      allow read: if isVerified();
+      allow write: if isVerified() && isSafeDocumentOrMedia();
+    }
+  }
+}

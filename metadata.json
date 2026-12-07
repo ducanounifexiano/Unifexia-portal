@@ -1,0 +1,6 @@
+{
+  "name": "Portal Institucional — Soberana Orden Ducanes de Unifexia",
+  "description": "Portal Institucional Oficial de la Soberana Orden Ducanes de Unifexia: Portal Público, Mi Espacio y Panel Administrativo.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

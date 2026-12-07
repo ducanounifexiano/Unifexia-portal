@@ -1,0 +1,1597 @@
+import React, { useMemo, useState } from 'react';
+import {
+  ArrowDown,
+  ArrowUp,
+  ChevronLeft,
+  ChevronRight,
+  CopyPlus,
+  Eye,
+  FileCode2,
+  History,
+  Layers,
+  LayoutTemplate,
+  Lock,
+  Plus,
+  RotateCcw,
+  Save,
+  Trash2,
+  Unlock,
+  Upload,
+} from 'lucide-react';
+import { DocumentSnapshotRenderer } from './DocumentSnapshotRenderer';
+import { DynamicFormRenderer } from './DynamicFormRenderer';
+import {
+  DOCUMENT_FONT_OPTIONS,
+  DOCUMENT_PAGE_PRESETS,
+  DOWNLOADABLE_TEMPLATE_VARIABLES,
+  INSTITUTIONAL_TEMPLATE_VARIABLES,
+  buildImmutableRenderedSnapshot,
+  buildResolvedVariableMap,
+  createDefaultPageFromPreset,
+  normalizeTemplatePages,
+} from '../../lib/documentUtils/documentRenderer';
+import { uploadProtectedFile } from '../../lib/firebase/storage';
+import { generateSafeId } from '../../lib/validation/schemas';
+import type {
+  DocumentFontFamily,
+  DocumentTemplateConfig,
+  DocumentTemplateElement,
+  DocumentTemplateElementKind,
+  DocumentTemplatePage,
+  DocumentTemplatePagePreset,
+  DocumentTemplateVersionSnapshot,
+  DynamicFormField,
+  DynamicFormSection,
+  GraphicSignatureRecord,
+  InstitutionalSealRecord,
+} from '../../types/portal';
+
+interface DocumentTemplateDesignerProps {
+  templateConfig: DocumentTemplateConfig;
+  onChangeTemplateConfig: (next: DocumentTemplateConfig) => void;
+  documentTitle: string;
+  folioPreview: string;
+  verificationCodePreview?: string;
+  issuerEntityName: string;
+  issuerAuthorityName: string;
+  issuerAuthorityTitle: string;
+  allSignatures: GraphicSignatureRecord[];
+  allSeals: InstitutionalSealRecord[];
+  eligibleSignatures: GraphicSignatureRecord[];
+  eligibleSeals: InstitutionalSealRecord[];
+  actorUid: string;
+  formFields?: DynamicFormField[];
+  formSections?: DynamicFormSection[];
+  includeFormVariables?: boolean;
+  showVersionHistoryControls?: boolean;
+  hideInternalPreviewToggle?: boolean;
+  readOnly?: boolean;
+  onFeedback?: (msg: string) => void;
+  onError?: (msg: string) => void;
+}
+
+export function DocumentTemplateDesigner({
+  templateConfig,
+  onChangeTemplateConfig,
+  documentTitle,
+  folioPreview,
+  verificationCodePreview = 'UNX-MUESTRA-0000',
+  issuerEntityName,
+  issuerAuthorityName,
+  issuerAuthorityTitle,
+  allSignatures,
+  allSeals,
+  eligibleSignatures,
+  eligibleSeals,
+  actorUid,
+  formFields = [],
+  formSections = [],
+  includeFormVariables = true,
+  showVersionHistoryControls = true,
+  hideInternalPreviewToggle = false,
+  readOnly = false,
+  onFeedback,
+  onError,
+}: DocumentTemplateDesignerProps) {
+  const pages = useMemo(
+    () => normalizeTemplatePages(templateConfig),
+    [templateConfig],
+  );
+  const [activePageId, setActivePageId] = useState<string>(
+    () => pages[0]?.pageId || 'pg_1',
+  );
+  const activePage = useMemo(
+    () => pages.find((p) => p.pageId === activePageId) || pages[0],
+    [pages, activePageId],
+  );
+  const [newPagePreset, setNewPagePreset] =
+    useState<DocumentTemplatePagePreset>('A4');
+
+  const [selectedElementId, setSelectedElementId] = useState<string>(
+    () => pages[0]?.elements[0]?.elementId || '',
+  );
+  const [uploadingAsset, setUploadingAsset] = useState(false);
+
+  const [designerViewMode, setDesignerViewMode] = useState<'editor' | 'preview'>(
+    'editor',
+  );
+  const [sampleRecipient, setSampleRecipient] = useState('Ciudadano de Muestra');
+  const [sampleFormValues, setSampleFormValues] = useState<
+    Record<string, string | boolean>
+  >({});
+
+  const [versionNote, setVersionNote] = useState('');
+  const [showVersionHistory, setShowVersionHistory] = useState(false);
+
+  const selectedElement = useMemo(
+    () =>
+      activePage?.elements.find((el) => el.elementId === selectedElementId) ||
+      null,
+    [activePage, selectedElementId],
+  );
+
+  const availableTextVariables = useMemo(
+    () =>
+      (includeFormVariables
+        ? INSTITUTIONAL_TEMPLATE_VARIABLES
+        : DOWNLOADABLE_TEMPLATE_VARIABLES
+      ).filter((v) => v.kind === 'text'),
+    [includeFormVariables],
+  );
+
+  const syncPagesIntoConfig = (nextPages: DocumentTemplatePage[]) => {
+    const first = nextPages[0];
+    onChangeTemplateConfig({
+      ...templateConfig,
+      pages: nextPages,
+      elements: first?.elements || [],
+      pageSize: first?.preset || templateConfig.pageSize,
+      pageOrientation: first?.pageOrientation || templateConfig.pageOrientation,
+      widthMm: first?.widthMm || templateConfig.widthMm,
+      heightMm: first?.heightMm || templateConfig.heightMm,
+      marginMm: first?.marginMm ?? templateConfig.marginMm,
+      backgroundColor: first?.backgroundColor || templateConfig.backgroundColor,
+      backgroundUrl: first?.backgroundUrl ?? templateConfig.backgroundUrl,
+      backgroundFit: first?.backgroundFit || templateConfig.backgroundFit,
+    });
+  };
+
+  const updateActivePage = (patch: Partial<DocumentTemplatePage>) => {
+    if (!activePage || readOnly) return;
+    const nextPages = pages.map((p) =>
+      p.pageId === activePage.pageId ? { ...p, ...patch } : p,
+    );
+    syncPagesIntoConfig(nextPages);
+  };
+
+  const handleAddPage = () => {
+    if (readOnly) return;
+    const newPage = createDefaultPageFromPreset(
+      newPagePreset,
+      `Página ${pages.length + 1}`,
+      pages.length,
+    );
+    const nextPages = [...pages, newPage];
+    syncPagesIntoConfig(nextPages);
+    setActivePageId(newPage.pageId);
+    setSelectedElementId('');
+  };
+
+  const handleDuplicateActivePage = () => {
+    if (!activePage || readOnly) return;
+    const clone: DocumentTemplatePage = {
+      ...JSON.parse(JSON.stringify(activePage)),
+      pageId: generateSafeId('pg'),
+      label: `${activePage.label} (copia)`,
+    };
+    clone.elements = clone.elements.map((el) => ({
+      ...el,
+      elementId: generateSafeId('el'),
+      pageId: clone.pageId,
+    }));
+    const nextPages = [...pages, clone];
+    syncPagesIntoConfig(nextPages);
+    setActivePageId(clone.pageId);
+    setSelectedElementId('');
+  };
+
+  const handleRemoveActivePage = () => {
+    if (!activePage || pages.length <= 1 || readOnly) return;
+    const nextPages = pages.filter((p) => p.pageId !== activePage.pageId);
+    syncPagesIntoConfig(nextPages);
+    setActivePageId(nextPages[0]?.pageId || '');
+    setSelectedElementId('');
+  };
+
+  const handleMoveActivePage = (delta: -1 | 1) => {
+    if (!activePage || pages.length <= 1 || readOnly) return;
+    const idx = pages.findIndex((p) => p.pageId === activePage.pageId);
+    const targetIdx = idx + delta;
+    if (idx < 0 || targetIdx < 0 || targetIdx >= pages.length) return;
+    const nextPages = [...pages];
+    const [moved] = nextPages.splice(idx, 1);
+    nextPages.splice(targetIdx, 0, moved);
+    syncPagesIntoConfig(nextPages);
+  };
+
+  const addTemplateElement = (
+    kind: DocumentTemplateElementKind,
+    token = '',
+    label = '',
+  ) => {
+    if (!activePage || readOnly) return;
+    if (token.includes('{{firma_digital}}')) {
+      onError?.(
+        'Variable prohibida: utilice {{firma_autoridad_emisora}} asociada a una firma gráfica.',
+      );
+      return;
+    }
+    if (!includeFormVariables && (token.includes('{{destinatario}}') || /\{\{campo_/.test(token))) {
+      onError?.(
+        'Los documentos descargables solo admiten variables institucionales de emisión y verificación.',
+      );
+      return;
+    }
+    const elementId = generateSafeId('el');
+    const newEl: DocumentTemplateElement = {
+      elementId,
+      pageId: activePage.pageId,
+      kind,
+      label: label || `Elemento ${kind}`,
+      content: token || (kind === 'text' ? 'Texto institucional' : token),
+      variableToken: token,
+      resourceId: '',
+      x: 14,
+      y: 22,
+      width: kind === 'qr' ? 14 : kind === 'seal' ? 18 : 38,
+      height: kind === 'qr' ? 14 : kind === 'seal' ? 18 : 10,
+      fontSize: 13,
+      fontWeight: 'normal',
+      fontStyle: 'normal',
+      textDecoration: 'none',
+      lineHeight: 1.35,
+      zIndex: (activePage.elements.length || 0) + 2,
+      fontFamily: 'serif',
+      color: '#1a1816',
+      align: 'left',
+    };
+    updateActivePage({
+      elements: [...activePage.elements, newEl],
+    });
+    setSelectedElementId(elementId);
+  };
+
+  const updateTemplateElement = (
+    elementId: string,
+    patch: Partial<DocumentTemplateElement>,
+  ) => {
+    if (!activePage || readOnly) return;
+    updateActivePage({
+      elements: activePage.elements.map((el) =>
+        el.elementId === elementId ? { ...el, ...patch } : el,
+      ),
+    });
+  };
+
+  const removeTemplateElement = (elementId: string) => {
+    if (!activePage || readOnly) return;
+    updateActivePage({
+      elements: activePage.elements.filter((el) => el.elementId !== elementId),
+    });
+    setSelectedElementId('');
+  };
+
+  const handleShiftElementLayer = (elementId: string, delta: 1 | -1) => {
+    if (!activePage || readOnly) return;
+    const target = activePage.elements.find((el) => el.elementId === elementId);
+    if (!target) return;
+    const nextZ = Math.max(1, Math.min(40, (target.zIndex ?? 2) + delta));
+    updateTemplateElement(elementId, { zIndex: nextZ });
+  };
+
+  const handleUploadTemplateImage = async (
+    target: 'page_background' | 'element_image',
+    file: File | null,
+  ) => {
+    if (!file || readOnly) return;
+    setUploadingAsset(true);
+    try {
+      const uploaded = await uploadProtectedFile('public/document-templates', file);
+      if (target === 'page_background') {
+        updateActivePage({ backgroundUrl: uploaded.downloadUrl });
+      } else if (selectedElement) {
+        updateTemplateElement(selectedElement.elementId, {
+          imageUrl: uploaded.downloadUrl,
+        });
+      }
+      onFeedback?.('Recurso gráfico cargado correctamente en la plantilla.');
+    } catch (err) {
+      onError?.(
+        err instanceof Error
+          ? err.message
+          : 'No se pudo cargar la imagen. Puede ingresar una URL HTTPS verificada.',
+      );
+    } finally {
+      setUploadingAsset(false);
+    }
+  };
+
+  const handleSnapshotTemplateVersion = () => {
+    if (readOnly) return;
+    const currentVersion = templateConfig.templateVersion || 1;
+    const snapshotEntry: DocumentTemplateVersionSnapshot = {
+      version: currentVersion,
+      savedAtISO: new Date().toISOString(),
+      savedByUid: actorUid,
+      note: versionNote.trim() || `Versión ${currentVersion} guardada en editor`,
+      pages: JSON.parse(JSON.stringify(pages)) as DocumentTemplatePage[],
+    };
+    const prevList = Array.isArray(templateConfig.templateVersions)
+      ? templateConfig.templateVersions
+      : [];
+    onChangeTemplateConfig({
+      ...templateConfig,
+      templateVersion: currentVersion + 1,
+      templateVersions: [snapshotEntry, ...prevList].slice(0, 12),
+    });
+    setVersionNote('');
+    onFeedback?.(
+      `Instantánea v${currentVersion} guardada en el historial (versión activa actual: v${
+        currentVersion + 1
+      }). Recuerde pulsar "Guardar configuración" para persistir.`,
+    );
+  };
+
+  const handleRestoreTemplateVersion = (entry: DocumentTemplateVersionSnapshot) => {
+    if (readOnly) return;
+    const restoredPages = JSON.parse(
+      JSON.stringify(entry.pages),
+    ) as DocumentTemplatePage[];
+    syncPagesIntoConfig(restoredPages);
+    setActivePageId(restoredPages[0]?.pageId || '');
+    setSelectedElementId('');
+    onFeedback?.(
+      `Diseño restaurado desde la versión v${entry.version}. Pulse "Guardar configuración" para confirmar.`,
+    );
+  };
+
+  const designerPreviewSnapshot = useMemo(() => {
+    const isPreview = !hideInternalPreviewToggle && designerViewMode === 'preview';
+    const sampleVars = buildResolvedVariableMap({
+      issuerEntityName: issuerEntityName || 'Entidad Emisora',
+      issuerAuthorityName: issuerAuthorityName || 'Autoridad Emisora',
+      issuerAuthorityTitle: issuerAuthorityTitle || 'Cargo Oficial',
+      folio: isPreview ? `${folioPreview}-MUESTRA` : folioPreview,
+      verificationCode: verificationCodePreview,
+      issueDate: new Date().toISOString().slice(0, 10),
+      recipientFullName: includeFormVariables ? sampleRecipient : undefined,
+      formValues: includeFormVariables ? sampleFormValues : undefined,
+    });
+    return buildImmutableRenderedSnapshot({
+      templateConfig,
+      resolvedVariables: sampleVars,
+      signatures: allSignatures,
+      seals: allSeals,
+      issuerEntityName,
+      issuerAuthorityName,
+      issuerAuthorityTitle,
+      isPreviewSample: isPreview,
+    });
+  }, [
+    templateConfig,
+    allSignatures,
+    allSeals,
+    issuerEntityName,
+    issuerAuthorityName,
+    issuerAuthorityTitle,
+    folioPreview,
+    verificationCodePreview,
+    includeFormVariables,
+    sampleRecipient,
+    sampleFormValues,
+    designerViewMode,
+    hideInternalPreviewToggle,
+  ]);
+
+  if (!activePage) {
+    return null;
+  }
+
+  return (
+    <div className="space-y-4">
+      {(!hideInternalPreviewToggle || showVersionHistoryControls) && (
+        <div className="bg-surface border border-hairline rounded-sm p-4 flex flex-wrap items-center justify-between gap-3">
+          {!hideInternalPreviewToggle ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setDesignerViewMode('editor')}
+                className={`min-h-[38px] inline-flex items-center gap-2 px-4 py-1.5 text-xs font-semibold rounded-sm cursor-pointer ${
+                  designerViewMode === 'editor'
+                    ? 'bg-sovereign-blue text-white'
+                    : 'bg-canvas border border-hairline text-navy-deep hover:bg-white'
+                }`}
+              >
+                <LayoutTemplate className="w-3.5 h-3.5" />
+                Diseñador de plantilla
+              </button>
+              <button
+                type="button"
+                onClick={() => setDesignerViewMode('preview')}
+                className={`min-h-[38px] inline-flex items-center gap-2 px-4 py-1.5 text-xs font-semibold rounded-sm cursor-pointer ${
+                  designerViewMode === 'preview'
+                    ? 'bg-sovereign-blue text-white'
+                    : 'bg-canvas border border-hairline text-navy-deep hover:bg-white'
+                }`}
+              >
+                <Eye className="w-3.5 h-3.5" />
+                Vista previa de plantilla
+              </button>
+            </div>
+          ) : (
+            <div className="text-xs font-semibold text-navy-deep">
+              Editor visual multipágina de documento oficial
+            </div>
+          )}
+
+          {showVersionHistoryControls &&
+            (hideInternalPreviewToggle || designerViewMode === 'editor') && (
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="font-semibold text-navy-deep">
+                  Plantilla v{templateConfig.templateVersion || 1}
+                </span>
+                <input
+                  type="text"
+                  value={versionNote}
+                  onChange={(e) => setVersionNote(e.target.value)}
+                  placeholder="Nota de versión (opcional)"
+                  disabled={readOnly}
+                  className="min-h-[34px] px-2.5 py-1 border border-hairline rounded-sm bg-canvas w-44"
+                />
+                <button
+                  type="button"
+                  disabled={readOnly}
+                  onClick={handleSnapshotTemplateVersion}
+                  className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 border border-hairline rounded-sm bg-canvas font-semibold text-navy-deep hover:bg-white cursor-pointer disabled:opacity-50"
+                >
+                  <Save className="w-3.5 h-3.5" /> Guardar versión
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowVersionHistory((v) => !v)}
+                  className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 border border-hairline rounded-sm bg-canvas text-ink-muted hover:text-navy-deep cursor-pointer"
+                >
+                  <History className="w-3.5 h-3.5" /> Historial (
+                  {templateConfig.templateVersions?.length || 0})
+                </button>
+              </div>
+            )}
+        </div>
+      )}
+
+      {showVersionHistoryControls &&
+        designerViewMode === 'editor' &&
+        showVersionHistory && (
+          <div className="bg-surface border border-hairline rounded-sm p-4 space-y-2 text-xs">
+            <div className="font-semibold text-navy-deep">
+              Versiones guardadas de la plantilla
+            </div>
+            {(templateConfig.templateVersions || []).length === 0 ? (
+              <p className="text-ink-muted">
+                No hay instantáneas guardadas todavía. Pulse «Guardar versión» para crear
+                un punto de restauración.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                {(templateConfig.templateVersions || []).map((v) => (
+                  <div
+                    key={`${v.version}-${v.savedAtISO}`}
+                    className="border border-hairline bg-canvas p-2.5 rounded-sm flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-semibold text-navy-deep">
+                        v{v.version} · {v.pages.length} pág.
+                      </div>
+                      <div className="text-[11px] text-ink-muted truncate">
+                        {v.note || v.savedAtISO.slice(0, 16)}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={readOnly}
+                      onClick={() => handleRestoreTemplateVersion(v)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold border border-hairline rounded-sm bg-surface hover:bg-white cursor-pointer shrink-0 disabled:opacity-50"
+                    >
+                      <RotateCcw className="w-3 h-3" /> Restaurar
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+      {!hideInternalPreviewToggle && designerViewMode === 'preview' ? (
+        <div className="bg-surface border border-hairline rounded-sm p-5 space-y-4">
+          <div className="border-b border-hairline pb-3 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h4 className="font-serif text-lg text-navy-deep">
+                Vista previa de plantilla (sin validez oficial)
+              </h4>
+              <p className="text-xs text-ink-muted mt-0.5">
+                Comprueba el resultado final multipágina con marca de agua de muestra y
+                descarga un PDF de prueba sin consumir folios ni escribir en el registro.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+            {includeFormVariables && (
+              <div className="xl:col-span-4 bg-canvas border border-hairline rounded-sm p-4 space-y-3 text-xs">
+                <div className="font-bold uppercase tracking-[0.08em] text-navy-deep border-b border-hairline pb-2">
+                  Datos auxiliares de prueba
+                </div>
+                <p className="text-[11px] text-ink-muted">
+                  Solo se utilizan para rellenar variables en esta previsualización y en el
+                  PDF de prueba.
+                </p>
+                <label className="block space-y-1">
+                  <span className="font-semibold text-navy-deep block">
+                    Destinatario de prueba
+                  </span>
+                  <input
+                    type="text"
+                    value={sampleRecipient}
+                    onChange={(e) => setSampleRecipient(e.target.value)}
+                    className="w-full min-h-[38px] px-3 py-1.5 border border-hairline rounded-sm bg-surface"
+                  />
+                </label>
+                {formFields.length > 0 && (
+                  <DynamicFormRenderer
+                    fields={formFields}
+                    sections={formSections}
+                    values={sampleFormValues}
+                    onChange={setSampleFormValues}
+                    compact
+                  />
+                )}
+              </div>
+            )}
+
+            <div className={includeFormVariables ? 'xl:col-span-8 min-w-0' : 'xl:col-span-12 min-w-0'}>
+              <DocumentSnapshotRenderer
+                snapshot={designerPreviewSnapshot}
+                folio={`${folioPreview}-MUESTRA`}
+                verificationCode={verificationCodePreview}
+                title={`${documentTitle} (Muestra)`}
+                isSampleWatermark
+                showActionToolbar
+                hideHtmlExport
+              />
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="space-y-4">
+          <div className="bg-surface border border-hairline rounded-sm p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-bold uppercase tracking-[0.08em] text-ink-muted mr-1">
+                Páginas ({pages.length}):
+              </span>
+              {pages.map((p, idx) => (
+                <button
+                  key={p.pageId}
+                  type="button"
+                  onClick={() => {
+                    setActivePageId(p.pageId);
+                    setSelectedElementId('');
+                  }}
+                  className={`min-h-[34px] px-3 py-1 text-xs font-semibold rounded-sm border cursor-pointer ${
+                    p.pageId === activePage.pageId
+                      ? 'bg-sovereign-blue text-white border-sovereign-blue'
+                      : 'bg-canvas border-hairline text-navy-deep hover:bg-white'
+                  }`}
+                >
+                  {idx + 1}. {p.label} ({p.widthMm}×{p.heightMm}mm)
+                </button>
+              ))}
+            </div>
+
+            {!readOnly && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={pages.findIndex((p) => p.pageId === activePage.pageId) <= 0}
+                  onClick={() => handleMoveActivePage(-1)}
+                  className="min-h-[34px] inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold border border-hairline rounded-sm bg-canvas hover:bg-white disabled:opacity-40 cursor-pointer"
+                  title="Mover página activa hacia atrás"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    pages.findIndex((p) => p.pageId === activePage.pageId) >=
+                    pages.length - 1
+                  }
+                  onClick={() => handleMoveActivePage(1)}
+                  className="min-h-[34px] inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold border border-hairline rounded-sm bg-canvas hover:bg-white disabled:opacity-40 cursor-pointer"
+                  title="Mover página activa hacia adelante"
+                >
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+
+                <select
+                  value={newPagePreset}
+                  onChange={(e) =>
+                    setNewPagePreset(e.target.value as DocumentTemplatePagePreset)
+                  }
+                  className="min-h-[34px] px-2 py-1 text-xs border border-hairline rounded-sm bg-canvas"
+                  aria-label="Formato para nueva página"
+                >
+                  {DOCUMENT_PAGE_PRESETS.map((pm) => (
+                    <option key={pm.preset} value={pm.preset}>
+                      {pm.label}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={handleAddPage}
+                  className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold border border-hairline rounded-sm bg-canvas hover:bg-white cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" /> Añadir
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDuplicateActivePage}
+                  className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold border border-hairline rounded-sm bg-canvas hover:bg-white cursor-pointer"
+                  title="Duplicar página activa"
+                >
+                  <CopyPlus className="w-3.5 h-3.5" /> Duplicar
+                </button>
+                <button
+                  type="button"
+                  disabled={pages.length <= 1}
+                  onClick={handleRemoveActivePage}
+                  className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold border border-hairline rounded-sm bg-canvas text-red-800 hover:bg-red-50 disabled:opacity-40 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" /> Eliminar
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+            <div className="xl:col-span-7 bg-surface border border-hairline rounded-sm p-4 space-y-3 min-w-0">
+              <div className="space-y-3 border-b border-hairline pb-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-bold uppercase tracking-[0.08em] text-navy-deep">
+                    Página activa: «{activePage.label}»
+                  </span>
+                  <span className="text-[11px] text-ink-muted">
+                    Los cambios de tamaño y membrete aplican solo a esta página.
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-xs">
+                  <label className="space-y-1 col-span-2 sm:col-span-2 lg:col-span-2">
+                    <span className="font-semibold text-navy-deep block">
+                      Nombre de página
+                    </span>
+                    <input
+                      type="text"
+                      disabled={readOnly}
+                      value={activePage.label}
+                      onChange={(e) => updateActivePage({ label: e.target.value })}
+                      className="w-full min-h-[34px] px-2 py-1 border border-hairline rounded-sm bg-canvas"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="font-semibold text-navy-deep block">Formato</span>
+                    <select
+                      disabled={readOnly}
+                      value={activePage.preset}
+                      onChange={(e) => {
+                        const preset = e.target.value as DocumentTemplatePagePreset;
+                        const meta = DOCUMENT_PAGE_PRESETS.find(
+                          (m) => m.preset === preset,
+                        );
+                        if (meta && preset !== 'custom') {
+                          updateActivePage({
+                            preset,
+                            pageOrientation: meta.defaultOrientation,
+                            widthMm: meta.widthMm,
+                            heightMm: meta.heightMm,
+                          });
+                        } else {
+                          updateActivePage({ preset });
+                        }
+                      }}
+                      className="w-full min-h-[34px] px-2 py-1 border border-hairline rounded-sm bg-canvas"
+                    >
+                      {DOCUMENT_PAGE_PRESETS.map((pm) => (
+                        <option key={pm.preset} value={pm.preset}>
+                          {pm.preset}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="space-y-1">
+                    <span className="font-semibold text-navy-deep block">
+                      Orientación
+                    </span>
+                    <select
+                      disabled={readOnly}
+                      value={activePage.pageOrientation}
+                      onChange={(e) => {
+                        const nextOrient = e.target.value as 'portrait' | 'landscape';
+                        let w = activePage.widthMm;
+                        let h = activePage.heightMm;
+                        if (
+                          (nextOrient === 'landscape' && w < h) ||
+                          (nextOrient === 'portrait' && w > h)
+                        ) {
+                          [w, h] = [h, w];
+                        }
+                        updateActivePage({
+                          pageOrientation: nextOrient,
+                          widthMm: w,
+                          heightMm: h,
+                        });
+                      }}
+                      className="w-full min-h-[34px] px-2 py-1 border border-hairline rounded-sm bg-canvas"
+                    >
+                      <option value="portrait">Vertical</option>
+                      <option value="landscape">Horizontal</option>
+                    </select>
+                  </label>
+                  <label className="space-y-1">
+                    <span className="font-semibold text-navy-deep block">Ancho mm</span>
+                    <input
+                      type="number"
+                      disabled={readOnly}
+                      min={30}
+                      max={600}
+                      step={0.5}
+                      value={activePage.widthMm}
+                      onChange={(e) =>
+                        updateActivePage({
+                          preset: 'custom',
+                          widthMm: Math.max(30, Number(e.target.value) || 210),
+                        })
+                      }
+                      className="w-full min-h-[34px] px-2 py-1 border border-hairline rounded-sm bg-canvas font-mono"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="font-semibold text-navy-deep block">Alto mm</span>
+                    <input
+                      type="number"
+                      disabled={readOnly}
+                      min={30}
+                      max={600}
+                      step={0.5}
+                      value={activePage.heightMm}
+                      onChange={(e) =>
+                        updateActivePage({
+                          preset: 'custom',
+                          heightMm: Math.max(30, Number(e.target.value) || 297),
+                        })
+                      }
+                      className="w-full min-h-[34px] px-2 py-1 border border-hairline rounded-sm bg-canvas font-mono"
+                    />
+                  </label>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <label className="flex items-center gap-1.5">
+                    <span className="font-semibold text-navy-deep">Margen (mm):</span>
+                    <input
+                      type="number"
+                      disabled={readOnly}
+                      min={0}
+                      max={50}
+                      value={activePage.marginMm}
+                      onChange={(e) =>
+                        updateActivePage({ marginMm: Number(e.target.value) || 0 })
+                      }
+                      className="w-16 min-h-[34px] px-2 py-1 border border-hairline rounded-sm bg-canvas font-mono"
+                    />
+                  </label>
+                  <input
+                    type="url"
+                    disabled={readOnly}
+                    value={activePage.backgroundUrl || ''}
+                    onChange={(e) =>
+                      updateActivePage({ backgroundUrl: e.target.value })
+                    }
+                    placeholder="URL HTTPS de membrete o imagen de fondo (opcional)"
+                    className="flex-1 min-w-[180px] min-h-[34px] px-2.5 py-1 border border-hairline rounded-sm bg-canvas"
+                  />
+                  <select
+                    disabled={readOnly}
+                    value={activePage.backgroundFit || 'cover'}
+                    onChange={(e) =>
+                      updateActivePage({
+                        backgroundFit: e.target.value as
+                          | 'cover'
+                          | 'contain'
+                          | 'fill',
+                      })
+                    }
+                    className="min-h-[34px] px-2 py-1 border border-hairline rounded-sm bg-canvas"
+                    aria-label="Ajuste del membrete o fondo"
+                  >
+                    <option value="cover">Cubrir (cover)</option>
+                    <option value="contain">Contener (contain)</option>
+                    <option value="fill">Estirar (fill)</option>
+                  </select>
+                  {!readOnly && (
+                    <label className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[34px] border border-hairline rounded-sm bg-canvas text-navy-deep font-semibold hover:bg-white cursor-pointer">
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>{uploadingAsset ? 'Subiendo...' : 'Subir fondo'}</span>
+                      <input
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp"
+                        disabled={uploadingAsset}
+                        className="sr-only"
+                        onChange={(e) =>
+                          void handleUploadTemplateImage(
+                            'page_background',
+                            e.target.files?.[0] ?? null,
+                          )
+                        }
+                      />
+                    </label>
+                  )}
+                  {!readOnly && activePage.backgroundUrl && (
+                    <button
+                      type="button"
+                      onClick={() => updateActivePage({ backgroundUrl: '' })}
+                      className="min-h-[34px] px-2.5 py-1 border border-hairline rounded-sm bg-canvas text-red-800 hover:bg-red-50 cursor-pointer"
+                    >
+                      Quitar fondo
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <p className="text-[11px] text-ink-muted">
+                Seleccione un elemento en el lienzo o en la lista de capas. Arrastre
+                para posicionarlo o utilice el tirador inferior derecho azul para
+                redimensionarlo.
+              </p>
+
+              <DocumentSnapshotRenderer
+                snapshot={designerPreviewSnapshot}
+                folio={folioPreview}
+                verificationCode={verificationCodePreview}
+                title={documentTitle}
+                interactive={!readOnly}
+                activePageId={activePage.pageId}
+                onChangeActivePage={(id) => {
+                  setActivePageId(id);
+                  setSelectedElementId('');
+                }}
+                selectedElementId={selectedElementId}
+                onSelectElement={setSelectedElementId}
+                onMoveElement={
+                  readOnly ? undefined : (elId, x, y) => updateTemplateElement(elId, { x, y })
+                }
+                onResizeElement={
+                  readOnly
+                    ? undefined
+                    : (elId, width, height) =>
+                        updateTemplateElement(elId, { width, height })
+                }
+              />
+            </div>
+
+            {!readOnly && (
+              <div className="xl:col-span-5 space-y-4 min-w-0">
+                <div className="bg-surface border border-hairline rounded-sm p-4 space-y-3">
+                  <div className="text-xs font-bold uppercase tracking-[0.08em] text-navy-deep flex items-center gap-1.5 border-b border-hairline pb-2">
+                    <FileCode2 className="w-4 h-4 text-sovereign-blue" />
+                    <span>1. Elementos y variables dinámicas</span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => addTemplateElement('text', '', 'Texto fijo')}
+                      className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold border border-hairline rounded-sm bg-canvas hover:bg-white cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3" /> Texto fijo
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => addTemplateElement('image', '', 'Imagen / Escudo')}
+                      className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold border border-hairline rounded-sm bg-canvas hover:bg-white cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3" /> Imagen
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        addTemplateElement(
+                          'signature',
+                          '{{firma_autoridad_emisora}}',
+                          'Firma gráfica de autoridad',
+                        )
+                      }
+                      className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold border border-hairline rounded-sm bg-canvas hover:bg-white cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3" /> Firma gráfica
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        addTemplateElement(
+                          'seal',
+                          '{{sello_entidad_emisora}}',
+                          'Sello institucional',
+                        )
+                      }
+                      className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold border border-hairline rounded-sm bg-canvas hover:bg-white cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3" /> Sello
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        addTemplateElement(
+                          'qr',
+                          '{{qr_verificacion}}',
+                          'QR de verificación',
+                        )
+                      }
+                      className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold border border-hairline rounded-sm bg-canvas hover:bg-white cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3" /> QR
+                    </button>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-semibold text-ink-muted">
+                      {includeFormVariables
+                        ? 'Variables institucionales y de formulario:'
+                        : 'Variables institucionales permitidas (sin variables de solicitud ni destinatario):'}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+                      {availableTextVariables.map((v) => (
+                        <button
+                          key={v.token}
+                          type="button"
+                          onClick={() => addTemplateElement('variable', v.token, v.label)}
+                          className="px-2 py-1 text-[11px] font-mono border border-hairline rounded-sm bg-canvas text-sovereign-blue hover:bg-white cursor-pointer"
+                          title={v.description}
+                        >
+                          {v.token}
+                        </button>
+                      ))}
+                      {includeFormVariables &&
+                        formFields.map((f) => (
+                          <button
+                            key={f.fieldId}
+                            type="button"
+                            onClick={() =>
+                              addTemplateElement(
+                                'variable',
+                                `{{${f.variableKey}}}`,
+                                f.label,
+                              )
+                            }
+                            className="px-2 py-1 text-[11px] font-mono border border-gold-trim rounded-sm bg-canvas text-gold-dark hover:bg-white cursor-pointer"
+                          >
+                            {`{{${f.variableKey}}}`}
+                          </button>
+                        ))}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="bg-surface border border-hairline rounded-sm p-4 space-y-2.5">
+                  <div className="text-xs font-bold uppercase tracking-[0.08em] text-navy-deep flex items-center justify-between border-b border-hairline pb-2">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Layers className="w-4 h-4 text-sovereign-blue" />
+                      2. Capas de «{activePage.label}»
+                    </span>
+                    <span className="text-[11px] font-normal text-ink-muted">
+                      {activePage.elements.length} elemento(s)
+                    </span>
+                  </div>
+
+                  {activePage.elements.length === 0 ? (
+                    <p className="text-xs text-ink-muted py-2">
+                      Esta página no contiene elementos aún. Agregue un bloque arriba.
+                    </p>
+                  ) : (
+                    <div className="space-y-1 max-h-44 overflow-y-auto pr-0.5">
+                      {[...activePage.elements]
+                        .sort((a, b) => (b.zIndex ?? 1) - (a.zIndex ?? 1))
+                        .map((el) => {
+                          const active = el.elementId === selectedElementId;
+                          return (
+                            <div
+                              key={el.elementId}
+                              className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-sm border text-xs ${
+                                active
+                                  ? 'bg-sovereign-blue/10 border-sovereign-blue text-navy-deep'
+                                  : 'bg-canvas border-hairline text-navy-deep'
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => setSelectedElementId(el.elementId)}
+                                className="flex-1 min-w-0 text-left truncate cursor-pointer"
+                              >
+                                <span className="font-mono text-[10px] text-ink-muted mr-1.5">
+                                  Z{el.zIndex ?? 2}
+                                </span>
+                                <span className="font-semibold">{el.label}</span>
+                              </button>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => handleShiftElementLayer(el.elementId, 1)}
+                                  className="p-1 border border-hairline rounded-sm bg-surface hover:bg-white cursor-pointer"
+                                  title="Subir capa"
+                                >
+                                  <ArrowUp className="w-3 h-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleShiftElementLayer(el.elementId, -1)
+                                  }
+                                  className="p-1 border border-hairline rounded-sm bg-surface hover:bg-white cursor-pointer"
+                                  title="Bajar capa"
+                                >
+                                  <ArrowDown className="w-3 h-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    updateTemplateElement(el.elementId, {
+                                      locked: !el.locked,
+                                    })
+                                  }
+                                  className="p-1 border border-hairline rounded-sm bg-surface hover:bg-white cursor-pointer"
+                                  title={el.locked ? 'Desbloquear' : 'Bloquear'}
+                                >
+                                  {el.locked ? (
+                                    <Lock className="w-3 h-3 text-amber-700" />
+                                  ) : (
+                                    <Unlock className="w-3 h-3 text-ink-muted" />
+                                  )}
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                    </div>
+                  )}
+                </div>
+
+                <div className="bg-surface border border-hairline rounded-sm p-4 space-y-3 text-xs">
+                  <div className="text-xs font-bold uppercase tracking-[0.08em] text-navy-deep border-b border-hairline pb-2">
+                    3. Propiedades del elemento seleccionado
+                  </div>
+
+                  {!selectedElement ? (
+                    <div className="text-xs text-ink-muted py-5 text-center">
+                      Seleccione un elemento en el lienzo o en «Capas» para editar su
+                      contenido, tipografía, firma/sello, posición y dimensiones.
+                    </div>
+                  ) : (
+                    <div className="space-y-3.5">
+                      <div className="flex items-center justify-between gap-2 bg-canvas border border-hairline px-3 py-2 rounded-sm">
+                        <span className="font-semibold text-navy-deep truncate">
+                          {selectedElement.label}
+                        </span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateTemplateElement(selectedElement.elementId, {
+                                locked: !selectedElement.locked,
+                              })
+                            }
+                            className="min-h-[30px] inline-flex items-center gap-1 px-2 py-1 border border-hairline rounded-sm bg-surface cursor-pointer"
+                            title={
+                              selectedElement.locked
+                                ? 'Desbloquear posición'
+                                : 'Bloquear posición'
+                            }
+                          >
+                            {selectedElement.locked ? (
+                              <Lock className="w-3 h-3 text-amber-700" />
+                            ) : (
+                              <Unlock className="w-3 h-3 text-ink-muted" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              removeTemplateElement(selectedElement.elementId)
+                            }
+                            className="min-h-[30px] inline-flex items-center gap-1 px-2.5 py-1 text-red-800 border border-hairline rounded-sm bg-surface hover:bg-red-50 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" /> Quitar
+                          </button>
+                        </div>
+                      </div>
+
+                      <label className="block space-y-1">
+                        <span className="font-semibold text-navy-deep block">
+                          Nombre del bloque
+                        </span>
+                        <input
+                          type="text"
+                          value={selectedElement.label}
+                          onChange={(e) =>
+                            updateTemplateElement(selectedElement.elementId, {
+                              label: e.target.value,
+                            })
+                          }
+                          className="w-full min-h-[34px] px-2.5 py-1 border border-hairline rounded-sm bg-canvas"
+                        />
+                      </label>
+
+                      {(selectedElement.kind === 'text' ||
+                        selectedElement.kind === 'variable') && (
+                        <div className="space-y-3 border-t border-hairline pt-3">
+                          <div className="font-semibold text-navy-deep">
+                            Texto y tipografía
+                          </div>
+                          <label className="block space-y-1">
+                            <span className="text-ink-muted block">
+                              Contenido / Variables
+                            </span>
+                            <textarea
+                              rows={3}
+                              value={selectedElement.content}
+                              onChange={(e) =>
+                                updateTemplateElement(selectedElement.elementId, {
+                                  content: e.target.value,
+                                })
+                              }
+                              className="w-full px-2.5 py-1.5 border border-hairline rounded-sm bg-canvas font-sans"
+                            />
+                          </label>
+
+                          <div className="grid grid-cols-2 gap-2">
+                            <label className="space-y-1">
+                              <span>Tipografía (10 fuentes)</span>
+                              <select
+                                value={selectedElement.fontFamily || 'serif'}
+                                onChange={(e) =>
+                                  updateTemplateElement(selectedElement.elementId, {
+                                    fontFamily: e.target.value as DocumentFontFamily,
+                                  })
+                                }
+                                className="w-full min-h-[34px] px-2 py-1 border border-hairline rounded-sm bg-canvas"
+                              >
+                                {DOCUMENT_FONT_OPTIONS.map((f) => (
+                                  <option key={f.id} value={f.id}>
+                                    {f.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                            <label className="space-y-1">
+                              <span>Peso</span>
+                              <select
+                                value={selectedElement.fontWeight || 'normal'}
+                                onChange={(e) =>
+                                  updateTemplateElement(selectedElement.elementId, {
+                                    fontWeight: e.target.value as
+                                      | 'normal'
+                                      | 'semibold'
+                                      | 'bold',
+                                  })
+                                }
+                                className="w-full min-h-[34px] px-2 py-1 border border-hairline rounded-sm bg-canvas"
+                              >
+                                <option value="normal">Normal</option>
+                                <option value="semibold">Seminegrita</option>
+                                <option value="bold">Negrita</option>
+                              </select>
+                            </label>
+                          </div>
+
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                            <label className="space-y-1">
+                              <span>Tamaño (px)</span>
+                              <input
+                                type="number"
+                                min={6}
+                                max={64}
+                                value={selectedElement.fontSize || 13}
+                                onChange={(e) =>
+                                  updateTemplateElement(selectedElement.elementId, {
+                                    fontSize: Number(e.target.value),
+                                  })
+                                }
+                                className="w-full min-h-[34px] px-2 py-1 border border-hairline rounded-sm bg-canvas"
+                              />
+                            </label>
+                            <label className="space-y-1">
+                              <span>Interlineado</span>
+                              <input
+                                type="number"
+                                step={0.05}
+                                min={0.9}
+                                max={3}
+                                value={selectedElement.lineHeight || 1.35}
+                                onChange={(e) =>
+                                  updateTemplateElement(selectedElement.elementId, {
+                                    lineHeight: Number(e.target.value),
+                                  })
+                                }
+                                className="w-full min-h-[34px] px-2 py-1 border border-hairline rounded-sm bg-canvas"
+                              />
+                            </label>
+                            <label className="space-y-1">
+                              <span>Alineación</span>
+                              <select
+                                value={selectedElement.align || 'left'}
+                                onChange={(e) =>
+                                  updateTemplateElement(selectedElement.elementId, {
+                                    align: e.target.value as
+                                      | 'left'
+                                      | 'center'
+                                      | 'right',
+                                  })
+                                }
+                                className="w-full min-h-[34px] px-1.5 py-1 border border-hairline rounded-sm bg-canvas"
+                              >
+                                <option value="left">Izquierda</option>
+                                <option value="center">Centro</option>
+                                <option value="right">Derecha</option>
+                              </select>
+                            </label>
+                            <label className="space-y-1">
+                              <span>Color texto</span>
+                              <input
+                                type="color"
+                                value={selectedElement.color || '#1a1816'}
+                                onChange={(e) =>
+                                  updateTemplateElement(selectedElement.elementId, {
+                                    color: e.target.value,
+                                  })
+                                }
+                                className="w-full h-[34px] border border-hairline rounded-sm bg-canvas"
+                              />
+                            </label>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-3">
+                            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={selectedElement.fontStyle === 'italic'}
+                                onChange={(e) =>
+                                  updateTemplateElement(selectedElement.elementId, {
+                                    fontStyle: e.target.checked ? 'italic' : 'normal',
+                                  })
+                                }
+                              />
+                              <span className="italic">Cursiva</span>
+                            </label>
+                            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={selectedElement.textDecoration === 'underline'}
+                                onChange={(e) =>
+                                  updateTemplateElement(selectedElement.elementId, {
+                                    textDecoration: e.target.checked
+                                      ? 'underline'
+                                      : 'none',
+                                  })
+                                }
+                              />
+                              <span className="underline">Subrayado</span>
+                            </label>
+                            <label className="inline-flex items-center gap-1.5">
+                              <span>Espaciado (px):</span>
+                              <input
+                                type="number"
+                                step={0.2}
+                                min={-2}
+                                max={12}
+                                value={selectedElement.letterSpacing ?? 0}
+                                onChange={(e) =>
+                                  updateTemplateElement(selectedElement.elementId, {
+                                    letterSpacing: Number(e.target.value) || 0,
+                                  })
+                                }
+                                className="w-16 min-h-[28px] px-1.5 border border-hairline rounded-sm bg-canvas font-mono"
+                              />
+                            </label>
+                          </div>
+                        </div>
+                      )}
+
+                      {selectedElement.kind === 'image' && (
+                        <div className="space-y-2 border-t border-hairline pt-3">
+                          <div className="font-semibold text-navy-deep">
+                            Imagen / Escudo
+                          </div>
+                          <label className="block space-y-1">
+                            <span className="text-ink-muted block">
+                              URL de imagen (HTTPS)
+                            </span>
+                            <input
+                              type="url"
+                              value={selectedElement.imageUrl || ''}
+                              onChange={(e) =>
+                                updateTemplateElement(selectedElement.elementId, {
+                                  imageUrl: e.target.value,
+                                })
+                              }
+                              className="w-full min-h-[34px] px-2.5 py-1 border border-hairline rounded-sm bg-canvas"
+                            />
+                          </label>
+                          <label className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-hairline rounded-sm bg-canvas text-navy-deep font-semibold hover:bg-white cursor-pointer">
+                            <Upload className="w-3.5 h-3.5" />
+                            <span>Subir imagen</span>
+                            <input
+                              type="file"
+                              accept="image/png,image/jpeg,image/webp"
+                              disabled={uploadingAsset}
+                              className="sr-only"
+                              onChange={(e) =>
+                                void handleUploadTemplateImage(
+                                  'element_image',
+                                  e.target.files?.[0] ?? null,
+                                )
+                              }
+                            />
+                          </label>
+                        </div>
+                      )}
+
+                      {selectedElement.kind === 'signature' && (() => {
+                        const selectedSig =
+                          eligibleSignatures.find(
+                            (s) => s.signatureId === selectedElement.resourceId,
+                          ) ||
+                          allSignatures.find(
+                            (s) => s.signatureId === selectedElement.resourceId,
+                          ) ||
+                          null;
+                        const isSigEligible = Boolean(
+                          selectedSig &&
+                            eligibleSignatures.some(
+                              (s) => s.signatureId === selectedSig.signatureId,
+                            ),
+                        );
+
+                        return (
+                          <div className="space-y-2 border-t border-hairline pt-3">
+                            <label className="block space-y-1">
+                              <span className="font-semibold text-navy-deep block">
+                                Firma gráfica de Centro de Firmas y Sellos (no criptográfica)
+                              </span>
+                              <select
+                                value={selectedElement.resourceId || ''}
+                                onChange={(e) =>
+                                  updateTemplateElement(selectedElement.elementId, {
+                                    resourceId: e.target.value,
+                                    variableToken: '{{firma_autoridad_emisora}}',
+                                  })
+                                }
+                                className="w-full min-h-[36px] px-2.5 py-1 border border-hairline rounded-sm bg-canvas"
+                              >
+                                <option value="">Seleccione firma gráfica activa...</option>
+                                {eligibleSignatures.map((sig) => (
+                                  <option key={sig.signatureId} value={sig.signatureId}>
+                                    {sig.label} — {sig.ownerName} ({sig.validFrom || 'Actual'} →{' '}
+                                    {sig.validUntil || 'Vigente'})
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                            {eligibleSignatures.length === 0 && (
+                              <p className="text-[11px] text-amber-800">
+                                No hay firmas activas y vigentes para la autoridad/emisor y
+                                categorías seleccionadas.
+                              </p>
+                            )}
+                            {selectedSig && (
+                              <div
+                                className={`p-2.5 rounded-sm border text-[11px] space-y-0.5 ${
+                                  isSigEligible
+                                    ? 'bg-canvas border-hairline text-ink-secondary'
+                                    : 'bg-red-50 border-red-300 text-red-900'
+                                }`}
+                              >
+                                <div className="font-semibold text-navy-deep">
+                                  {selectedSig.label} · Titular: {selectedSig.ownerName}
+                                </div>
+                                <div>
+                                  Estado: <span className="font-mono">{selectedSig.status}</span> ·
+                                  Vigencia: {selectedSig.validFrom || 'Desde registro'} →{' '}
+                                  {selectedSig.validUntil || 'Sin vencimiento'}
+                                </div>
+                                {selectedSig.usageConditions && (
+                                  <div>Condiciones: {selectedSig.usageConditions}</div>
+                                )}
+                                {!isSigEligible && (
+                                  <div className="font-semibold">
+                                    Esta firma no está habilitada actualmente para la autoridad o
+                                    vigencia configurada; reasígnala antes de emitir.
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
+
+                      {selectedElement.kind === 'seal' && (() => {
+                        const sealToken =
+                          selectedElement.variableToken || '{{sello_entidad_emisora}}';
+                        const isAuthorityScope = sealToken === '{{sello_autoridad_emisora}}';
+                        const scopedSeals = eligibleSeals.filter((s) =>
+                          isAuthorityScope
+                            ? s.ownerActorType === 'authority'
+                            : s.ownerActorType === 'entity' || s.ownerActorType === 'institution',
+                        );
+                        const selectedSeal =
+                          eligibleSeals.find((s) => s.sealId === selectedElement.resourceId) ||
+                          allSeals.find((s) => s.sealId === selectedElement.resourceId) ||
+                          null;
+                        const isSealCompatible = Boolean(
+                          selectedSeal &&
+                            scopedSeals.some((s) => s.sealId === selectedSeal.sealId),
+                        );
+
+                        return (
+                          <div className="space-y-2 border-t border-hairline pt-3">
+                            <div className="font-semibold text-navy-deep">
+                              Sello oficial de Centro de Firmas y Sellos
+                            </div>
+                            <label className="block space-y-1">
+                              <span className="text-ink-muted block">
+                                Ámbito de variable del sello
+                              </span>
+                              <select
+                                value={sealToken}
+                                onChange={(e) => {
+                                  const nextToken = e.target.value;
+                                  const nextAuthScope =
+                                    nextToken === '{{sello_autoridad_emisora}}';
+                                  const currentValidForNext =
+                                    selectedSeal &&
+                                    (nextAuthScope
+                                      ? selectedSeal.ownerActorType === 'authority'
+                                      : selectedSeal.ownerActorType === 'entity' ||
+                                        selectedSeal.ownerActorType === 'institution');
+                                  updateTemplateElement(selectedElement.elementId, {
+                                    variableToken: nextToken,
+                                    resourceId: currentValidForNext
+                                      ? selectedElement.resourceId
+                                      : '',
+                                  });
+                                }}
+                                className="w-full min-h-[34px] px-2.5 py-1 border border-hairline rounded-sm bg-canvas"
+                              >
+                                <option value="{{sello_entidad_emisora}}">
+                                  {'{{sello_entidad_emisora}}'} (Sello de entidad / institución)
+                                </option>
+                                <option value="{{sello_autoridad_emisora}}">
+                                  {'{{sello_autoridad_emisora}}'} (Sello de autoridad)
+                                </option>
+                              </select>
+                            </label>
+                            <label className="block space-y-1">
+                              <span className="text-ink-muted block">
+                                Sello específico por nombre, titular y propósito ({scopedSeals.length}{' '}
+                                disponible{scopedSeals.length === 1 ? '' : 's'})
+                              </span>
+                              <select
+                                value={selectedElement.resourceId || ''}
+                                onChange={(e) =>
+                                  updateTemplateElement(selectedElement.elementId, {
+                                    resourceId: e.target.value,
+                                  })
+                                }
+                                className="w-full min-h-[36px] px-2.5 py-1 border border-hairline rounded-sm bg-canvas"
+                              >
+                                <option value="">Seleccione explícitamente un sello...</option>
+                                {scopedSeals.map((seal) => (
+                                  <option key={seal.sealId} value={seal.sealId}>
+                                    {seal.label} — {seal.ownerName} — {seal.purpose} (
+                                    {seal.validFrom || 'Actual'} → {seal.validUntil || 'Vigente'})
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                            {scopedSeals.length === 0 && (
+                              <p className="text-[11px] text-amber-800">
+                                {isAuthorityScope
+                                  ? 'La autoridad emisora seleccionada no tiene sellos activos propios; cambia a {{sello_entidad_emisora}} o registra un sello para la autoridad.'
+                                  : 'La entidad/institución emisora seleccionada no tiene sellos activos disponibles para estas categorías.'}
+                              </p>
+                            )}
+                            {selectedSeal && (
+                              <div
+                                className={`p-2.5 rounded-sm border text-[11px] space-y-0.5 ${
+                                  isSealCompatible
+                                    ? 'bg-canvas border-hairline text-ink-secondary'
+                                    : 'bg-red-50 border-red-300 text-red-900'
+                                }`}
+                              >
+                                <div className="font-semibold text-navy-deep">
+                                  {selectedSeal.label} · Propósito: {selectedSeal.purpose}
+                                </div>
+                                <div>Titular: {selectedSeal.ownerName}</div>
+                                <div>
+                                  Estado: <span className="font-mono">{selectedSeal.status}</span> ·
+                                  Vigencia: {selectedSeal.validFrom || 'Desde registro'} →{' '}
+                                  {selectedSeal.validUntil || 'Sin vencimiento'}
+                                </div>
+                                {selectedSeal.usageConditions && (
+                                  <div>Condiciones: {selectedSeal.usageConditions}</div>
+                                )}
+                                {!isSealCompatible && (
+                                  <div className="font-semibold">
+                                    El sello elegido no corresponde al ámbito o titularidad vigente;
+                                    selecciona un sello válido antes de emitir.
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
+
+                      <div className="space-y-1.5 border-t border-hairline pt-3">
+                        <div className="font-semibold text-navy-deep">
+                          Posicionamiento y dimensiones (%)
+                        </div>
+                        <div className="grid grid-cols-5 gap-2">
+                          {(
+                            [
+                              { k: 'x', label: 'X %', min: 0, max: 100, step: 0.5 },
+                              { k: 'y', label: 'Y %', min: 0, max: 100, step: 0.5 },
+                              { k: 'width', label: 'Ancho %', min: 4, max: 100, step: 0.5 },
+                              { k: 'height', label: 'Alto %', min: 3, max: 100, step: 0.5 },
+                              { k: 'zIndex', label: 'Capa Z', min: 1, max: 40, step: 1 },
+                            ] as const
+                          ).map((dim) => (
+                            <label key={dim.k} className="space-y-1">
+                              <span>{dim.label}</span>
+                              <input
+                                type="number"
+                                step={dim.step}
+                                min={dim.min}
+                                max={dim.max}
+                                value={
+                                  selectedElement[dim.k] ??
+                                  (dim.k === 'zIndex' ? 2 : 0)
+                                }
+                                onChange={(e) =>
+                                  updateTemplateElement(selectedElement.elementId, {
+                                    [dim.k]: Number(e.target.value),
+                                  })
+                                }
+                                className="w-full min-h-[34px] px-1.5 py-1 border border-hairline rounded-sm bg-canvas font-mono"
+                              />
+                            </label>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,2807 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Hardened Primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isInitialOwnerEmail() {
+      return isVerified() && request.auth.token.email.lower() == 'ducanado.soberano.de.unifexia@gmail.com';
+    }
+
+    function setupExists() {
+      return exists(/databases/$(database)/documents/systemSetup/adminBootstrap);
+    }
+
+    function setupData() {
+      return get(/databases/$(database)/documents/systemSetup/adminBootstrap).data;
+    }
+
+    function adminExists() {
+      return exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function adminData() {
+      return get(/databases/$(database)/documents/admins/$(request.auth.uid)).data;
+    }
+
+    function isMasterCategory(data) {
+      return data.roleLevel in ['master_admin', 'super_admin'] ||
+        ('adminCategory' in data && data.adminCategory == 'master_admin');
+    }
+
+    function isTechnicalCategory(data) {
+      return data.roleLevel == 'technical_admin' ||
+        ('adminCategory' in data && data.adminCategory == 'technical_admin');
+    }
+
+    function isGovernmentalCategory(data) {
+      return data.roleLevel in ['governmental_admin', 'administrator'] ||
+        ('adminCategory' in data && data.adminCategory == 'governmental_admin');
+    }
+
+    function isHonorificCategory(data) {
+      return data.roleLevel == 'honorific_admin' ||
+        ('adminCategory' in data && data.adminCategory == 'honorific_admin');
+    }
+
+    function isAnyAdmin() {
+      return isVerified() && adminExists() && adminData().isActive == true;
+    }
+
+    function isMasterAdmin() {
+      return isVerified() &&
+        adminExists() &&
+        adminData().isActive == true &&
+        isMasterCategory(adminData());
+    }
+
+    function hasModule(mod) {
+      return isMasterAdmin() || (
+        isVerified() &&
+        adminExists() &&
+        adminData().isActive == true &&
+        mod != 'settings' &&
+        mod != 'authorities' &&
+        adminData().modules is map &&
+        mod in adminData().modules &&
+        adminData().modules[mod] == true
+      );
+    }
+
+    function hasAnyModule2(m1, m2) {
+      return isMasterAdmin() || (
+        isVerified() &&
+        adminExists() &&
+        adminData().isActive == true &&
+        adminData().modules is map && (
+          (m1 in adminData().modules && adminData().modules[m1] == true) ||
+          (m2 in adminData().modules && adminData().modules[m2] == true)
+        )
+      );
+    }
+
+    function hasAnyModule3(m1, m2, m3) {
+      return isMasterAdmin() || (
+        isVerified() &&
+        adminExists() &&
+        adminData().isActive == true &&
+        adminData().modules is map && (
+          (m1 in adminData().modules && adminData().modules[m1] == true) ||
+          (m2 in adminData().modules && adminData().modules[m2] == true) ||
+          (m3 in adminData().modules && adminData().modules[m3] == true)
+        )
+      );
+    }
+
+    function hasGranular(perm, fallbackModule) {
+      return isMasterAdmin() || (
+        hasModule(fallbackModule) && (
+          !('granularPermissions' in adminData()) ||
+          (adminData().granularPermissions is map && (
+            !(perm in adminData().granularPermissions) ||
+            adminData().granularPermissions[perm] == true
+          ))
+        )
+      );
+    }
+
+    function hasCentroGranular(perm) {
+      return isMasterAdmin() || (
+        hasModule('documentary_office') && (
+          (
+            perm != 'deleteIssuingResources' &&
+            !('granularPermissions' in adminData())
+          ) ||
+          (
+            'granularPermissions' in adminData() &&
+            adminData().granularPermissions is map && (
+              (perm in adminData().granularPermissions && adminData().granularPermissions[perm] == true) ||
+              (
+                perm != 'deleteIssuingResources' &&
+                !(perm in adminData().granularPermissions) &&
+                'manageIssuersAndSeals' in adminData().granularPermissions &&
+                adminData().granularPermissions.manageIssuersAndSeals == true
+              )
+            )
+          )
+        )
+      );
+    }
+
+    function userDocExists() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userDocData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isApprovedCitizen() {
+      return isVerified() && userDocExists() && userDocData().isCitizen == true;
+    }
+
+    function userHasAnyStatusIn(targetList) {
+      return userDocExists() && targetList is list && (
+        ('institutionalStatusId' in userDocData() && userDocData().institutionalStatusId != '' && userDocData().institutionalStatusId in targetList) ||
+        ('institutionalStatusIds' in userDocData() && userDocData().institutionalStatusIds is list && (
+          (userDocData().institutionalStatusIds.size() > 0 && userDocData().institutionalStatusIds[0] in targetList) ||
+          (userDocData().institutionalStatusIds.size() > 1 && userDocData().institutionalStatusIds[1] in targetList) ||
+          (userDocData().institutionalStatusIds.size() > 2 && userDocData().institutionalStatusIds[2] in targetList) ||
+          (userDocData().institutionalStatusIds.size() > 3 && userDocData().institutionalStatusIds[3] in targetList) ||
+          (userDocData().institutionalStatusIds.size() > 4 && userDocData().institutionalStatusIds[4] in targetList) ||
+          (userDocData().institutionalStatusIds.size() > 5 && userDocData().institutionalStatusIds[5] in targetList)
+        ))
+      );
+    }
+
+    function canAccessMemberDocTier(tier) {
+      return isVerified() && userDocExists() && (
+        (tier == 'citizen' && userDocData().isCitizen == true) ||
+        (tier in ['political', 'diplomatic', 'military', 'noble', 'religious', 'royal', 'clergy'] &&
+          userDocData().allowedDocTiers is list && (
+            tier in userDocData().allowedDocTiers ||
+            (tier == 'clergy' && 'religious' in userDocData().allowedDocTiers) ||
+            (tier == 'religious' && 'clergy' in userDocData().allowedDocTiers)
+          ))
+      );
+    }
+
+    // 3. Validation Blueprints
+    function isValidUserAccount(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'username', 'displayName', 'legalNameVerified', 'email',
+          'avatarPreset', 'accountCategory', 'institutionalStatusId',
+          'institutionalStatusLabel', 'allowedDocTiers', 'isCitizen',
+          'citizenRecordId', 'preferredLocale', 'emailNotifications',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'username', 'displayName', 'legalNameVerified', 'email',
+          'avatarPreset', 'accountCategory', 'institutionalStatusId',
+          'institutionalStatusLabel', 'institutionalStatusIds', 'allowedDocTiers', 'isCitizen',
+          'citizenRecordId', 'preferredLocale', 'emailNotifications',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.username is string && data.username.size() >= 3 && data.username.size() <= 40
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.legalNameVerified is bool
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.avatarPreset is string && data.avatarPreset in ['crest-neutral', 'crest-lapis', 'crest-bronze', 'crest-forest']
+        && data.accountCategory is string && data.accountCategory in ['registered_user', 'citizenship_applicant', 'approved_citizen', 'restricted', 'suspended', 'institutional_member']
+        && data.institutionalStatusId is string && data.institutionalStatusId.size() <= 128
+        && data.institutionalStatusLabel is string && data.institutionalStatusLabel.size() <= 120
+        && (!('institutionalStatusIds' in data) || (
+          data.institutionalStatusIds is list &&
+          data.institutionalStatusIds.size() <= 15 &&
+          (data.institutionalStatusIds.size() == 0 || data.institutionalStatusIds[0] is string)
+        ))
+        && data.allowedDocTiers is list && data.allowedDocTiers.size() <= 8
+        && (data.allowedDocTiers.size() == 0 || data.allowedDocTiers[0] is string)
+        && data.isCitizen is bool
+        && data.citizenRecordId is string && data.citizenRecordId.size() <= 128
+        && data.preferredLocale == 'es'
+        && data.emailNotifications is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminRegistry(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'roleLevel', 'isActive', 'modules', 'grantedByUid', 'grantedAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'accountType', 'accountNature', 'adminCategory', 'roleLevel',
+          'institutionalIdentifier', 'description', 'administrativeRole', 'associatedEntityName',
+          'linkedUserUid', 'linkedUsername', 'assignmentJustification',
+          'operatorName', 'operatorEmail', 'operatorRoleNote',
+          'isActive', 'modules', 'granularPermissions', 'grantedByUid', 'grantedAt', 'updatedAt'
+        ])
+        && isValidId(data.uid) && data.uid == userId
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && (!('accountType' in data) || data.accountType == 'administrative_institutional')
+        && (!('accountNature' in data) || data.accountNature in ['institutional', 'personal_holder'])
+        && (!('adminCategory' in data) || data.adminCategory in ['master_admin', 'technical_admin', 'governmental_admin', 'honorific_admin'])
+        && data.roleLevel in ['master_admin', 'technical_admin', 'governmental_admin', 'honorific_admin', 'administrator', 'super_admin']
+        && (!('institutionalIdentifier' in data) || (data.institutionalIdentifier is string && data.institutionalIdentifier.size() <= 64))
+        && (!('description' in data) || (data.description is string && data.description.size() <= 500))
+        && (!('administrativeRole' in data) || (data.administrativeRole is string && data.administrativeRole.size() <= 160))
+        && (!('associatedEntityName' in data) || (data.associatedEntityName is string && data.associatedEntityName.size() <= 160))
+        && (!('linkedUserUid' in data) || (data.linkedUserUid is string && data.linkedUserUid.size() <= 128))
+        && (!('linkedUsername' in data) || (data.linkedUsername is string && data.linkedUsername.size() <= 40))
+        && (!('assignmentJustification' in data) || (data.assignmentJustification is string && data.assignmentJustification.size() <= 500))
+        && (!('operatorName' in data) || (data.operatorName is string && data.operatorName.size() <= 120))
+        && (!('operatorEmail' in data) || (data.operatorEmail is string && data.operatorEmail.size() <= 254))
+        && (!('operatorRoleNote' in data) || (data.operatorRoleNote is string && data.operatorRoleNote.size() <= 200))
+        && data.isActive is bool
+        && data.modules is map
+        && data.modules.keys().hasOnly([
+          'dashboard', 'applications', 'services', 'documents', 'laws', 'calls', 'newspaper',
+          'communications', 'documentary_office', 'authorities', 'registry',
+          'statuses', 'settings'
+        ])
+        && (!('granularPermissions' in data) || (
+          data.granularPermissions is map &&
+          data.granularPermissions.keys().hasOnly([
+            'manageIssuersAndSeals',
+            'createIssuingActors', 'editIssuingActors',
+            'registerGraphicSignatures', 'editGraphicSignatures',
+            'registerInstitutionalSeals', 'editInstitutionalSeals',
+            'suspendReactivateIssuingResources', 'deleteIssuingResources',
+            'viewIssuingHistory',
+            'manageDocumentServices', 'issueManualDocuments',
+            'approveDocuments', 'annulDocuments', 'reissueDocuments',
+            'manageCalls', 'evaluateCalls', 'publishCallResults',
+            'editNewspaperArticles', 'reviewApproveNewspaper',
+            'publishScheduleNewspaper', 'manageNewspaperCatalog',
+            'manageNewspaperFrontpage',
+            'editCommunications', 'reviewApproveCommunications',
+            'publishScheduleCommunications', 'manageCommunicationAudiences',
+            'manageCommunicationCatalog'
+          ])
+        ))
+        && (
+          isMasterCategory(data) || (
+            (!('settings' in data.modules) || data.modules.settings == false) &&
+            (!('authorities' in data.modules) || data.modules.authorities == false)
+          )
+        )
+        && (
+          !('accountNature' in data) || (
+            (
+              data.accountNature == 'institutional' &&
+              (isMasterCategory(data) || isTechnicalCategory(data)) &&
+              !('linkedUserUid' in data)
+            ) ||
+            (
+              data.accountNature == 'personal_holder' &&
+              (isGovernmentalCategory(data) || isHonorificCategory(data)) &&
+              'linkedUserUid' in data &&
+              isValidId(data.linkedUserUid)
+            )
+          )
+        )
+        && data.grantedByUid is string && data.grantedByUid.size() >= 1 && data.grantedByUid.size() <= 128
+        && data.grantedAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSystemSetupPublicStatus(data, setupId) {
+      return setupId == 'publicStatus'
+        && data.keys().hasAll(['setupId', 'setupLocked', 'updatedAt'])
+        && data.keys().hasOnly(['setupId', 'setupLocked', 'updatedAt'])
+        && data.setupId == 'publicStatus'
+        && data.setupLocked is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminBootstrap(data, setupId) {
+      return setupId == 'adminBootstrap'
+        && data.keys().hasAll([
+          'setupId', 'setupLocked', 'masterAdminUid', 'masterAdminEmail',
+          'initializedByOperatorName', 'initializedByOperatorEmail',
+          'initializedAtISO', 'recoveryEnabled', 'recoveryEmail', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'setupId', 'setupLocked', 'masterAdminUid', 'masterAdminEmail',
+          'initializedByOperatorName', 'initializedByOperatorEmail',
+          'initializedAtISO', 'recoveryEnabled', 'recoveryEmail',
+          'lastRecoveredAtISO', 'updatedAt'
+        ])
+        && data.setupId == 'adminBootstrap'
+        && data.setupLocked is bool
+        && isValidId(data.masterAdminUid)
+        && data.masterAdminEmail is string && data.masterAdminEmail.size() >= 3 && data.masterAdminEmail.size() <= 254
+        && data.initializedByOperatorName is string && data.initializedByOperatorName.size() >= 1 && data.initializedByOperatorName.size() <= 120
+        && data.initializedByOperatorEmail is string && data.initializedByOperatorEmail.size() >= 3 && data.initializedByOperatorEmail.size() <= 254
+        && data.initializedAtISO is string && data.initializedAtISO.size() >= 4 && data.initializedAtISO.size() <= 40
+        && data.recoveryEnabled is bool
+        && data.recoveryEmail is string && data.recoveryEmail.size() <= 254
+        && (!('lastRecoveredAtISO' in data) || (data.lastRecoveredAtISO is string && data.lastRecoveredAtISO.size() <= 40))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCitizenRecord(data, citizenId) {
+      return data.keys().hasAll([
+          'citizenId', 'uid', 'registryNumber', 'verifiedFullName',
+          'institutionalStatusId', 'institutionalStatusLabel', 'affiliationCategory',
+          'titlesOrRanks', 'isPubliclyListed', 'approvedByUid', 'approvedAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'citizenId', 'uid', 'registryNumber', 'verifiedFullName',
+          'institutionalStatusId', 'institutionalStatusLabel', 'affiliationCategory',
+          'titlesOrRanks', 'isPubliclyListed', 'approvedByUid', 'approvedAt', 'updatedAt'
+        ])
+        && isValidId(data.citizenId) && data.citizenId == citizenId
+        && isValidId(data.uid)
+        && data.registryNumber is string && data.registryNumber.size() >= 3 && data.registryNumber.size() <= 64
+        && data.verifiedFullName is string && data.verifiedFullName.size() >= 1 && data.verifiedFullName.size() <= 120
+        && data.institutionalStatusId is string && data.institutionalStatusId.size() <= 128
+        && data.institutionalStatusLabel is string && data.institutionalStatusLabel.size() <= 120
+        && data.affiliationCategory in ['civil', 'nobility', 'clergy', 'government', 'ducanes_forces', 'anpesj']
+        && data.titlesOrRanks is list && data.titlesOrRanks.size() <= 10
+        && (data.titlesOrRanks.size() == 0 || data.titlesOrRanks[0] is string)
+        && data.isPubliclyListed is bool
+        && data.approvedByUid is string && data.approvedByUid.size() >= 1 && data.approvedByUid.size() <= 128
+        && data.approvedAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPublicDirectoryEntry(data, entryId) {
+      return data.keys().hasAll([
+          'entryId', 'section', 'structureGroup', 'titleOrPosition',
+          'holderName', 'categoryOrRank', 'orderIndex', 'notes',
+          'isAuthorizedPublic', 'updatedByUid', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'entryId', 'section', 'structureGroup', 'titleOrPosition',
+          'holderName', 'categoryOrRank', 'orderIndex', 'notes',
+          'isAuthorizedPublic', 'updatedByUid', 'updatedAt'
+        ])
+        && isValidId(data.entryId) && data.entryId == entryId
+        && data.section in ['nobility', 'clergy', 'government', 'anpesj', 'ducanes_forces']
+        && data.structureGroup is string && data.structureGroup.size() <= 64
+        && data.titleOrPosition is string && data.titleOrPosition.size() >= 1 && data.titleOrPosition.size() <= 160
+        && data.holderName is string && data.holderName.size() <= 140
+        && data.categoryOrRank is string && data.categoryOrRank.size() <= 120
+        && data.orderIndex is number
+        && data.notes is string && data.notes.size() <= 1500
+        && data.isAuthorizedPublic is bool
+        && data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAuthorityRecord(data, authorityId) {
+      return data.keys().hasAll([
+          'authorityId', 'name', 'bodyType', 'isAdministrativeDepartment',
+          'holderUid', 'holderDisplayName', 'description', 'isActive',
+          'isPublic', 'updatedByUid', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'authorityId', 'name', 'bodyType', 'isAdministrativeDepartment',
+          'holderUid', 'holderDisplayName', 'description', 'isActive',
+          'isPublic', 'updatedByUid', 'updatedAt'
+        ])
+        && isValidId(data.authorityId) && data.authorityId == authorityId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
+        && data.bodyType in ['power_1', 'power_2', 'power_3', 'power_4', 'anpesj', 'ducano', 'vicepresidente', 'congreso_ducanes', 'consejo_judicial', 'consejo_samaritano', 'rectoria', 'rectoria_politica_registro_democracia', 'noble_house', 'clergy_office', 'military_command', 'other_authority']
+        && data.isAdministrativeDepartment is bool
+        && data.holderUid is string && data.holderUid.size() <= 128
+        && data.holderDisplayName is string && data.holderDisplayName.size() <= 140
+        && data.description is string && data.description.size() <= 2000
+        && data.isActive is bool
+        && data.isPublic is bool
+        && data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidInstitutionalStatus(data, statusId) {
+      return data.keys().hasAll(['statusId', 'code', 'name', 'category', 'grantsMemberDocTiers', 'description', 'isActive', 'updatedAt'])
+        && data.keys().hasOnly([
+          'statusId', 'code', 'name', 'category', 'grantsMemberDocTiers',
+          'grantsInstitutionalSections', 'description', 'isActive',
+          'validityMode', 'defaultValidityDays', 'additionalConfig',
+          'accessConditions', 'assignmentMode', 'automaticRule',
+          'modificationHistory', 'createdByUid', 'createdByName', 'createdAtISO',
+          'updatedAt'
+        ])
+        && isValidId(data.statusId) && data.statusId == statusId
+        && data.code is string && data.code.size() >= 2 && data.code.size() <= 40
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
+        && data.category in ['citizenship', 'nobility', 'clergy', 'military', 'government', 'sanction']
+        && data.grantsMemberDocTiers is list && data.grantsMemberDocTiers.size() <= 8
+        && (data.grantsMemberDocTiers.size() == 0 || data.grantsMemberDocTiers[0] is string)
+        && (!('grantsInstitutionalSections' in data) || (
+          data.grantsInstitutionalSections is list &&
+          data.grantsInstitutionalSections.size() <= 6 &&
+          (data.grantsInstitutionalSections.size() == 0 || data.grantsInstitutionalSections[0] is string)
+        ))
+        && data.description is string && data.description.size() <= 800
+        && data.isActive is bool
+        && (!('validityMode' in data) || data.validityMode in ['indefinite', 'fixed_term'])
+        && (!('defaultValidityDays' in data) || (data.defaultValidityDays is int && data.defaultValidityDays >= 0 && data.defaultValidityDays <= 36500))
+        && (!('additionalConfig' in data) || data.additionalConfig is map)
+        && (!('accessConditions' in data) || data.accessConditions is map)
+        && (!('assignmentMode' in data) || data.assignmentMode in ['manual', 'automatic', 'both'])
+        && (!('automaticRule' in data) || data.automaticRule is map)
+        && (!('modificationHistory' in data) || (data.modificationHistory is list && data.modificationHistory.size() <= 50 && (data.modificationHistory.size() == 0 || data.modificationHistory[0] is map)))
+        && (!('createdByUid' in data) || (data.createdByUid is string && data.createdByUid.size() <= 128))
+        && (!('createdByName' in data) || (data.createdByName is string && data.createdByName.size() <= 120))
+        && (!('createdAtISO' in data) || (data.createdAtISO is string && data.createdAtISO.size() <= 40))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidInstitutionalStatusAssignment(data, assignmentId) {
+      return data.keys().hasAll([
+          'assignmentId', 'uid', 'username', 'accountDisplayName', 'statusId',
+          'statusCode', 'statusNameSnapshot', 'grantsSectionsSnapshot',
+          'grantsCitizenTierSnapshot', 'origin', 'status', 'grantedByUid',
+          'grantedByName', 'reason', 'validFromISO', 'validUntilISO',
+          'history', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'assignmentId', 'uid', 'username', 'accountDisplayName', 'statusId',
+          'statusCode', 'statusNameSnapshot', 'grantsSectionsSnapshot',
+          'grantsCitizenTierSnapshot', 'origin', 'status', 'grantedByUid',
+          'grantedByName', 'triggerEventType', 'triggerReferenceId',
+          'triggerDocumentFolio', 'triggerServiceId', 'eventDedupeKey',
+          'reason', 'validFromISO', 'validUntilISO', 'revokedAtISO',
+          'revokedByUid', 'revokedByName', 'revokeReason',
+          'reviewFlagged', 'reviewFlagNote', 'history', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.assignmentId) && data.assignmentId == assignmentId
+        && isValidId(data.uid)
+        && data.username is string && data.username.size() <= 40
+        && data.accountDisplayName is string && data.accountDisplayName.size() <= 120
+        && isValidId(data.statusId)
+        && data.statusCode is string && data.statusCode.size() >= 2 && data.statusCode.size() <= 40
+        && data.statusNameSnapshot is string && data.statusNameSnapshot.size() >= 2 && data.statusNameSnapshot.size() <= 120
+        && data.grantsSectionsSnapshot is list && data.grantsSectionsSnapshot.size() <= 6
+        && (data.grantsSectionsSnapshot.size() == 0 || data.grantsSectionsSnapshot[0] is string)
+        && data.grantsCitizenTierSnapshot is bool
+        && data.origin in ['manual', 'automatic']
+        && data.status in ['active', 'suspended', 'expired', 'revoked']
+        && data.grantedByUid is string && data.grantedByUid.size() >= 1 && data.grantedByUid.size() <= 128
+        && data.grantedByName is string && data.grantedByName.size() <= 120
+        && (!('triggerEventType' in data) || data.triggerEventType in ['document_issued', 'application_approved', 'citizenship_approved'])
+        && (!('triggerReferenceId' in data) || (data.triggerReferenceId is string && data.triggerReferenceId.size() <= 128))
+        && (!('triggerDocumentFolio' in data) || (data.triggerDocumentFolio is string && data.triggerDocumentFolio.size() <= 64))
+        && (!('triggerServiceId' in data) || (data.triggerServiceId is string && data.triggerServiceId.size() <= 128))
+        && (!('eventDedupeKey' in data) || (data.eventDedupeKey is string && data.eventDedupeKey.size() <= 180))
+        && data.reason is string && data.reason.size() <= 500
+        && data.validFromISO is string && data.validFromISO.size() <= 40
+        && data.validUntilISO is string && data.validUntilISO.size() <= 40
+        && (!('revokedAtISO' in data) || (data.revokedAtISO is string && data.revokedAtISO.size() <= 40))
+        && (!('revokedByUid' in data) || (data.revokedByUid is string && data.revokedByUid.size() <= 128))
+        && (!('revokedByName' in data) || (data.revokedByName is string && data.revokedByName.size() <= 120))
+        && (!('revokeReason' in data) || (data.revokeReason is string && data.revokeReason.size() <= 500))
+        && (!('reviewFlagged' in data) || data.reviewFlagged is bool)
+        && (!('reviewFlagNote' in data) || (data.reviewFlagNote is string && data.reviewFlagNote.size() <= 500))
+        && data.history is list && data.history.size() <= 50
+        && (data.history.size() == 0 || data.history[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidApplication(data, applicationId) {
+      return data.keys().hasAll([
+          'applicationId', 'applicantUid', 'applicantName', 'type', 'callId',
+          'subject', 'statement', 'requestedLegalName', 'attachmentUrls',
+          'status', 'adminObservations', 'reviewerUid', 'statusHistory',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'applicationId', 'applicantUid', 'applicantName', 'type', 'callId',
+          'subject', 'statement', 'requestedLegalName', 'attachmentUrls',
+          'status', 'adminObservations', 'reviewerUid', 'statusHistory',
+          'isAssistedThirdParty', 'submittedByAdminUid', 'submittedByOperatorName',
+          'submittedByOperatorEmail', 'beneficiaryFullName', 'beneficiaryReference',
+          'beneficiaryTargetUid', 'linkedDocumentId', 'serviceId', 'formResponses',
+          'evaluationScores', 'evaluationTotal', 'evaluationNotes', 'evaluationDecision',
+          'evaluatedByUid', 'evaluatedByName', 'evaluatedAtISO', 'publishedResultVisible',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.applicationId) && data.applicationId == applicationId
+        && isValidId(data.applicantUid)
+        && data.applicantName is string && data.applicantName.size() >= 1 && data.applicantName.size() <= 120
+        && data.type in ['citizenship', 'identity_correction', 'documentation', 'nobility', 'clergy', 'ducanes_forces', 'call_submission', 'general']
+        && data.callId is string && data.callId.size() <= 128
+        && data.subject is string && data.subject.size() >= 3 && data.subject.size() <= 180
+        && data.statement is string && data.statement.size() >= 10 && data.statement.size() <= 4000
+        && data.requestedLegalName is string && data.requestedLegalName.size() <= 120
+        && data.attachmentUrls is list && data.attachmentUrls.size() <= 5
+        && (data.attachmentUrls.size() == 0 || data.attachmentUrls[0] is string)
+        && data.status in ['draft', 'submitted', 'under_review', 'info_requested', 'approved', 'rejected', 'cancelled']
+        && data.adminObservations is string && data.adminObservations.size() <= 2000
+        && data.reviewerUid is string && data.reviewerUid.size() <= 128
+        && data.statusHistory is list && data.statusHistory.size() <= 25
+        && (data.statusHistory.size() == 0 || data.statusHistory[0] is map)
+        && (!('isAssistedThirdParty' in data) || data.isAssistedThirdParty is bool)
+        && (!('submittedByAdminUid' in data) || (data.submittedByAdminUid is string && data.submittedByAdminUid.size() <= 128))
+        && (!('submittedByOperatorName' in data) || (data.submittedByOperatorName is string && data.submittedByOperatorName.size() <= 120))
+        && (!('submittedByOperatorEmail' in data) || (data.submittedByOperatorEmail is string && data.submittedByOperatorEmail.size() <= 254))
+        && (!('beneficiaryFullName' in data) || (data.beneficiaryFullName is string && data.beneficiaryFullName.size() <= 120))
+        && (!('beneficiaryReference' in data) || (data.beneficiaryReference is string && data.beneficiaryReference.size() <= 240))
+        && (!('beneficiaryTargetUid' in data) || (data.beneficiaryTargetUid is string && data.beneficiaryTargetUid.size() <= 128))
+        && (!('linkedDocumentId' in data) || (data.linkedDocumentId is string && data.linkedDocumentId.size() <= 128))
+        && (!('serviceId' in data) || (data.serviceId is string && data.serviceId.size() <= 128))
+        && (!('formResponses' in data) || (data.formResponses is map && data.formResponses.size() <= 50))
+        && (!('evaluationScores' in data) || (data.evaluationScores is list && data.evaluationScores.size() <= 30 && (data.evaluationScores.size() == 0 || data.evaluationScores[0] is map)))
+        && (!('evaluationTotal' in data) || data.evaluationTotal is number)
+        && (!('evaluationNotes' in data) || (data.evaluationNotes is string && data.evaluationNotes.size() <= 2000))
+        && (!('evaluationDecision' in data) || data.evaluationDecision in ['pending', 'recommended', 'selected', 'not_selected'])
+        && (!('evaluatedByUid' in data) || (data.evaluatedByUid is string && data.evaluatedByUid.size() <= 128))
+        && (!('evaluatedByName' in data) || (data.evaluatedByName is string && data.evaluatedByName.size() <= 120))
+        && (!('evaluatedAtISO' in data) || (data.evaluatedAtISO is string && data.evaluatedAtISO.size() <= 40))
+        && (!('publishedResultVisible' in data) || data.publishedResultVisible is bool)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDocumentRecord(data, documentId) {
+      return data.keys().hasAll([
+          'documentId', 'folio', 'verificationCode', 'sha256Checksum', 'title',
+          'category', 'accessTier', 'ownerUid', 'issuingAuthority', 'issuedByUid',
+          'issueDate', 'fileUrl', 'storagePath', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'documentId', 'folio', 'verificationCode', 'sha256Checksum', 'title',
+          'category', 'accessTier', 'ownerUid', 'issuingAuthority', 'issuedByUid',
+          'issueDate', 'fileUrl', 'storagePath', 'status',
+          'officeRecordId', 'serviceId', 'serviceName', 'originType',
+          'emitterEntityId', 'emitterEntityName', 'emitterAuthorityId', 'emitterAuthorityName', 'emitterAuthorityTitle',
+          'formValues', 'renderedSnapshot', 'templateVersionUsed', 'folioOverridden', 'folioOverrideReason',
+          'reissuedFromDocumentId', 'reissuedToDocumentId', 'annulledReason',
+          'lastStatusReason', 'lastStatusChangedAtISO',
+          'lastStatusChangedByUid', 'lastStatusChangedByName', 'statusHistory',
+          'issuanceMode', 'managedByAdminUid', 'issuedByOperatorName', 'issuedByOperatorEmail',
+          'recipientFullName', 'recipientReference', 'recipientContactEmail', 'linkedApplicationId',
+          'deliveryStatus', 'deliveredToUid', 'deliveredToEmail', 'deliveredAtISO',
+          'deliveredByOperatorName', 'documentContentSummary',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.documentId) && data.documentId == documentId
+        && isValidId(data.folio) && data.folio.size() >= 3 && data.folio.size() <= 64
+        && data.verificationCode is string && data.verificationCode.size() >= 4 && data.verificationCode.size() <= 64
+        && data.sha256Checksum is string && data.sha256Checksum.size() <= 128
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 200
+        && data.category in ['civil', 'political', 'diplomatic', 'military', 'noble', 'religious', 'royal', 'citizen_credential', 'certificate', 'resolution', 'clergy', 'institutional']
+        && data.accessTier in ['public', 'private_owner', 'citizen', 'political', 'diplomatic', 'military', 'noble', 'religious', 'royal', 'clergy']
+        && data.ownerUid is string && data.ownerUid.size() <= 128
+        && data.issuingAuthority is string && data.issuingAuthority.size() >= 2 && data.issuingAuthority.size() <= 160
+        && data.issuedByUid is string && data.issuedByUid.size() >= 1 && data.issuedByUid.size() <= 128
+        && data.issueDate is string && data.issueDate.size() >= 4 && data.issueDate.size() <= 40
+        && data.fileUrl is string && data.fileUrl.size() <= 2048
+        && data.storagePath is string && data.storagePath.size() <= 512
+        && data.status in ['active', 'revoked', 'draft']
+        && (!('officeRecordId' in data) || (data.officeRecordId is string && data.officeRecordId.size() <= 128))
+        && (!('serviceId' in data) || (data.serviceId is string && data.serviceId.size() <= 128))
+        && (!('serviceName' in data) || (data.serviceName is string && data.serviceName.size() <= 180))
+        && (!('originType' in data) || data.originType in ['manual_module', 'application_approved', 'reissued', 'legacy_direct'])
+        && (!('emitterEntityId' in data) || (data.emitterEntityId is string && data.emitterEntityId.size() <= 128))
+        && (!('emitterEntityName' in data) || (data.emitterEntityName is string && data.emitterEntityName.size() <= 180))
+        && (!('emitterAuthorityId' in data) || (data.emitterAuthorityId is string && data.emitterAuthorityId.size() <= 128))
+        && (!('emitterAuthorityName' in data) || (data.emitterAuthorityName is string && data.emitterAuthorityName.size() <= 180))
+        && (!('emitterAuthorityTitle' in data) || (data.emitterAuthorityTitle is string && data.emitterAuthorityTitle.size() <= 160))
+        && (!('formValues' in data) || (data.formValues is map && data.formValues.size() <= 60))
+        && (!('renderedSnapshot' in data) || data.renderedSnapshot is map)
+        && (!('templateVersionUsed' in data) || data.templateVersionUsed is number)
+        && (!('folioOverridden' in data) || data.folioOverridden is bool)
+        && (!('folioOverrideReason' in data) || (data.folioOverrideReason is string && data.folioOverrideReason.size() <= 400))
+        && (!('reissuedFromDocumentId' in data) || (data.reissuedFromDocumentId is string && data.reissuedFromDocumentId.size() <= 128))
+        && (!('reissuedToDocumentId' in data) || (data.reissuedToDocumentId is string && data.reissuedToDocumentId.size() <= 128))
+        && (!('annulledReason' in data) || (data.annulledReason is string && data.annulledReason.size() <= 400))
+        && (!('lastStatusReason' in data) || (data.lastStatusReason is string && data.lastStatusReason.size() <= 400))
+        && (!('lastStatusChangedAtISO' in data) || (data.lastStatusChangedAtISO is string && data.lastStatusChangedAtISO.size() <= 40))
+        && (!('lastStatusChangedByUid' in data) || (data.lastStatusChangedByUid is string && data.lastStatusChangedByUid.size() <= 128))
+        && (!('lastStatusChangedByName' in data) || (data.lastStatusChangedByName is string && data.lastStatusChangedByName.size() <= 120))
+        && (!('statusHistory' in data) || (data.statusHistory is list && data.statusHistory.size() <= 50 && (data.statusHistory.size() == 0 || data.statusHistory[0] is map)))
+        && (!('issuanceMode' in data) || data.issuanceMode in ['standard', 'manual_third_party'])
+        && (!('managedByAdminUid' in data) || (data.managedByAdminUid is string && data.managedByAdminUid.size() <= 128))
+        && (!('issuedByOperatorName' in data) || (data.issuedByOperatorName is string && data.issuedByOperatorName.size() <= 120))
+        && (!('issuedByOperatorEmail' in data) || (data.issuedByOperatorEmail is string && data.issuedByOperatorEmail.size() <= 254))
+        && (!('recipientFullName' in data) || (data.recipientFullName is string && data.recipientFullName.size() <= 120))
+        && (!('recipientReference' in data) || (data.recipientReference is string && data.recipientReference.size() <= 240))
+        && (!('recipientContactEmail' in data) || (data.recipientContactEmail is string && data.recipientContactEmail.size() <= 254))
+        && (!('linkedApplicationId' in data) || (data.linkedApplicationId is string && data.linkedApplicationId.size() <= 128))
+        && (!('deliveryStatus' in data) || data.deliveryStatus in ['not_applicable', 'custodied_for_delivery', 'delivered_to_account'])
+        && (!('deliveredToUid' in data) || (data.deliveredToUid is string && data.deliveredToUid.size() <= 128))
+        && (!('deliveredToEmail' in data) || (data.deliveredToEmail is string && data.deliveredToEmail.size() <= 254))
+        && (!('deliveredAtISO' in data) || (data.deliveredAtISO is string && data.deliveredAtISO.size() <= 40))
+        && (!('deliveredByOperatorName' in data) || (data.deliveredByOperatorName is string && data.deliveredByOperatorName.size() <= 120))
+        && (!('documentContentSummary' in data) || (data.documentContentSummary is string && data.documentContentSummary.size() <= 4000))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDocumentVerificationBase(data) {
+      return data.keys().hasAll([
+          'folio', 'verificationCode', 'documentId', 'title', 'category',
+          'issuingAuthority', 'issueDate', 'sha256Checksum', 'status', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'folio', 'verificationCode', 'documentId', 'officeRecordId', 'title', 'category',
+          'issuingAuthority', 'issueDate', 'sha256Checksum', 'status',
+          'statusReason', 'statusChangedAtISO', 'documentKind',
+          'replacesFolio', 'replacedByFolio', 'replacedByDocumentId', 'updatedAt'
+        ])
+        && isValidId(data.folio) && data.folio.size() >= 3 && data.folio.size() <= 64
+        && isValidId(data.verificationCode) && data.verificationCode.size() >= 4 && data.verificationCode.size() <= 64
+        && isValidId(data.documentId)
+        && (!('officeRecordId' in data) || (data.officeRecordId is string && data.officeRecordId.size() <= 128))
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 200
+        && data.category is string && data.category.size() >= 2 && data.category.size() <= 64
+        && data.issuingAuthority is string && data.issuingAuthority.size() >= 2 && data.issuingAuthority.size() <= 160
+        && data.issueDate is string && data.issueDate.size() >= 4 && data.issueDate.size() <= 40
+        && data.sha256Checksum is string && data.sha256Checksum.size() <= 128
+        && data.status in ['active', 'revoked', 'superseded']
+        && (!('statusReason' in data) || (data.statusReason is string && data.statusReason.size() <= 400))
+        && (!('statusChangedAtISO' in data) || (data.statusChangedAtISO is string && data.statusChangedAtISO.size() <= 40))
+        && (!('documentKind' in data) || data.documentKind in ['conventional', 'downloadable', 'institutional'])
+        && (!('replacesFolio' in data) || (data.replacesFolio is string && data.replacesFolio.size() <= 64))
+        && (!('replacedByFolio' in data) || (data.replacedByFolio is string && data.replacedByFolio.size() <= 64))
+        && (!('replacedByDocumentId' in data) || (data.replacedByDocumentId is string && data.replacedByDocumentId.size() <= 128))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDocumentVerification(data, folio) {
+      return isValidDocumentVerificationBase(data)
+        && data.folio == folio;
+    }
+
+    function isValidDocumentVerificationCode(data, verificationCode) {
+      return isValidDocumentVerificationBase(data)
+        && data.verificationCode.upper() == verificationCode;
+    }
+
+    function isValidDocumentaryOfficeRecord(data, recordId) {
+      return data.keys().hasAll([
+          'recordId', 'folio', 'recordType', 'linkedDocumentId', 'subject',
+          'issuingAuthority', 'status', 'notes', 'handledByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'recordId', 'folio', 'recordType', 'linkedDocumentId', 'subject',
+          'issuingAuthority', 'status', 'notes', 'handledByUid', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.recordId) && data.recordId == recordId
+        && data.folio is string && data.folio.size() >= 3 && data.folio.size() <= 64
+        && data.recordType in ['registration', 'issuance', 'certification', 'custody_transfer', 'verification_audit']
+        && data.linkedDocumentId is string && data.linkedDocumentId.size() <= 128
+        && data.subject is string && data.subject.size() >= 2 && data.subject.size() <= 220
+        && data.issuingAuthority is string && data.issuingAuthority.size() >= 2 && data.issuingAuthority.size() <= 160
+        && data.status in ['registered', 'in_process', 'certified', 'archived']
+        && data.notes is string && data.notes.size() <= 2000
+        && data.handledByUid is string && data.handledByUid.size() >= 1 && data.handledByUid.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLawOrDecree(data, actId) {
+      return data.keys().hasAll([
+          'actId', 'actType', 'documentNumber', 'title', 'summary',
+          'issuingAuthority', 'powerOrBody', 'publicationDate', 'pdfUrl',
+          'storagePath', 'status', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'actId', 'actType', 'documentNumber', 'title', 'summary',
+          'issuingAuthority', 'powerOrBody', 'publicationDate', 'pdfUrl',
+          'storagePath', 'status', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.actId) && data.actId == actId
+        && data.actType in ['law', 'decree', 'resolution', 'official_act']
+        && data.documentNumber is string && data.documentNumber.size() >= 1 && data.documentNumber.size() <= 80
+        && data.title is string && data.title.size() >= 3 && data.title.size() <= 240
+        && data.summary is string && data.summary.size() <= 2500
+        && data.issuingAuthority is string && data.issuingAuthority.size() >= 2 && data.issuingAuthority.size() <= 160
+        && data.powerOrBody is string && data.powerOrBody.size() <= 120
+        && data.publicationDate is string && data.publicationDate.size() >= 4 && data.publicationDate.size() <= 40
+        && data.pdfUrl is string && data.pdfUrl.size() <= 2048
+        && data.storagePath is string && data.storagePath.size() <= 512
+        && data.status in ['draft', 'published', 'repealed']
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNewsArticleExtras(data) {
+      return (!('leadSummary' in data) || (data.leadSummary is string && data.leadSummary.size() <= 800))
+        && (!('sectionId' in data) || (data.sectionId is string && data.sectionId.size() <= 128))
+        && (!('sectionName' in data) || (data.sectionName is string && data.sectionName.size() <= 120))
+        && (!('categoryIds' in data) || (data.categoryIds is list && data.categoryIds.size() <= 15))
+        && (!('categoryNames' in data) || (data.categoryNames is list && data.categoryNames.size() <= 15))
+        && (!('contentBlocks' in data) || (data.contentBlocks is list && data.contentBlocks.size() <= 80))
+        && (!('mainImageCaption' in data) || (data.mainImageCaption is string && data.mainImageCaption.size() <= 320))
+        && (!('gallery' in data) || (data.gallery is list && data.gallery.size() <= 30))
+        && (!('videos' in data) || (data.videos is list && data.videos.size() <= 15))
+        && (!('externalLinks' in data) || (data.externalLinks is list && data.externalLinks.size() <= 20))
+        && (!('pdfAttachments' in data) || (data.pdfAttachments is list && data.pdfAttachments.size() <= 20))
+        && (!('scheduledAtMs' in data) || (data.scheduledAtMs is int && data.scheduledAtMs >= 0))
+        && (!('history' in data) || (data.history is list && data.history.size() <= 60))
+        && (!('reviewNotes' in data) || (data.reviewNotes is string && data.reviewNotes.size() <= 2000));
+    }
+
+    function isValidNewsArticle(data, articleId) {
+      return data.keys().hasAll([
+          'articleId', 'headline', 'subtitle', 'category', 'content',
+          'mainImageUrl', 'videoUrl', 'externalUrl', 'pdfUrl',
+          'authorOrDepartment', 'status', 'publishedAt', 'createdByUid',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'articleId', 'headline', 'subtitle', 'leadSummary', 'sectionId', 'sectionName',
+          'category', 'categoryIds', 'categoryNames', 'content', 'contentBlocks',
+          'mainImageUrl', 'mainImageCaption', 'gallery', 'videoUrl', 'videos',
+          'externalUrl', 'externalLinks', 'pdfUrl', 'pdfAttachments',
+          'authorOrDepartment', 'status', 'publishedAt', 'publishedAtISO',
+          'scheduledAtISO', 'scheduledAtMs', 'reviewNotes', 'reviewedByUid',
+          'reviewedByName', 'reviewedAtISO', 'approvedByUid', 'approvedByName',
+          'approvedAtISO', 'publishedByUid', 'publishedByName', 'withdrawnAtISO',
+          'withdrawnByUid', 'archivedAtISO', 'archivedByUid', 'lastEditedByUid',
+          'lastEditedByName', 'lastEditedAtISO', 'history', 'createdByUid',
+          'createdByName', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.articleId) && data.articleId == articleId
+        && data.headline is string && data.headline.size() >= 3 && data.headline.size() <= 220
+        && data.subtitle is string && data.subtitle.size() <= 320
+        && data.category is string && data.category.size() >= 2 && data.category.size() <= 80
+        && data.content is string && data.content.size() >= 10 && data.content.size() <= 20000
+        && data.mainImageUrl is string && data.mainImageUrl.size() <= 2048
+        && data.videoUrl is string && data.videoUrl.size() <= 2048
+        && data.externalUrl is string && data.externalUrl.size() <= 2048
+        && data.pdfUrl is string && data.pdfUrl.size() <= 2048
+        && data.authorOrDepartment is string && data.authorOrDepartment.size() >= 2 && data.authorOrDepartment.size() <= 160
+        && data.status in ['draft', 'in_review', 'approved', 'scheduled', 'published', 'withdrawn', 'archived']
+        && data.publishedAt is string && data.publishedAt.size() <= 40
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && isValidNewsArticleExtras(data);
+    }
+
+    function isValidNewspaperSection(data, sectionId) {
+      return data.keys().hasAll([
+          'sectionId', 'code', 'name', 'description', 'orderIndex',
+          'status', 'createdByUid', 'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'sectionId', 'code', 'name', 'description', 'orderIndex',
+          'status', 'createdByUid', 'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.sectionId) && data.sectionId == sectionId
+        && data.code is string && data.code.size() >= 2 && data.code.size() <= 48
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
+        && data.description is string && data.description.size() <= 600
+        && data.orderIndex is int && data.orderIndex >= 0 && data.orderIndex <= 1000
+        && data.status in ['active', 'inactive', 'archived']
+        && data.createdByUid is string && data.createdByUid.size() >= 1
+        && data.updatedByUid is string && data.updatedByUid.size() >= 1
+        && data.createdAt is timestamp && data.updatedAt is timestamp;
+    }
+
+    function isValidNewspaperCategory(data, categoryId) {
+      return data.keys().hasAll([
+          'categoryId', 'code', 'name', 'description', 'sectionId',
+          'status', 'createdByUid', 'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'categoryId', 'code', 'name', 'description', 'sectionId',
+          'status', 'createdByUid', 'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.categoryId) && data.categoryId == categoryId
+        && data.code is string && data.code.size() >= 2 && data.code.size() <= 48
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
+        && data.description is string && data.description.size() <= 600
+        && data.sectionId is string && data.sectionId.size() <= 128
+        && data.status in ['active', 'inactive', 'archived']
+        && data.createdByUid is string && data.createdByUid.size() >= 1
+        && data.updatedByUid is string && data.updatedByUid.size() >= 1
+        && data.createdAt is timestamp && data.updatedAt is timestamp;
+    }
+
+    function isValidNewspaperFrontpage(data, configId) {
+      return configId == 'frontpage'
+        && data.keys().hasAll([
+          'configId', 'leadArticleId', 'featuredArticleIds', 'recentOrder',
+          'recentLimit', 'visibleSectionIds', 'selectedArticleIds',
+          'showArchiveSection', 'updatedByUid', 'updatedByName', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'configId', 'leadArticleId', 'featuredArticleIds', 'recentOrder',
+          'recentLimit', 'visibleSectionIds', 'selectedArticleIds',
+          'showArchiveSection', 'updatedByUid', 'updatedByName', 'updatedAt'
+        ])
+        && data.configId == 'frontpage'
+        && data.leadArticleId is string && data.leadArticleId.size() <= 128
+        && data.featuredArticleIds is list && data.featuredArticleIds.size() <= 12
+        && data.recentOrder in ['publishedAt_desc', 'manual']
+        && data.recentLimit is int && data.recentLimit >= 1 && data.recentLimit <= 30
+        && data.visibleSectionIds is list && data.visibleSectionIds.size() <= 30
+        && data.selectedArticleIds is list && data.selectedArticleIds.size() <= 30
+        && data.showArchiveSection is bool
+        && data.updatedByUid is string && data.updatedByUid.size() >= 1
+        && data.updatedByName is string && data.updatedByName.size() <= 140
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCommunicationProjections(data) {
+      return (data.status == 'published' || (
+          (!('publishedForPublic' in data) || data.publishedForPublic == false)
+          && (!('publishedForAllRegistered' in data) || data.publishedForAllRegistered == false)
+          && (!('publishedForCitizens' in data) || data.publishedForCitizens == false)
+          && (!('publishedTargetCategories' in data) || (data.publishedTargetCategories is list && data.publishedTargetCategories.size() == 0))
+          && (!('publishedTargetStatuses' in data) || (data.publishedTargetStatuses is list && data.publishedTargetStatuses.size() == 0))
+          && (!('publishedTargetUids' in data) || (data.publishedTargetUids is list && data.publishedTargetUids.size() == 0))
+        ))
+        && (!('placement' in data) || data.placement in ['portal_public', 'mi_espacio', 'both'])
+        && (!('placement' in data) || data.placement != 'mi_espacio' || data.audience != 'public');
+    }
+
+    function isValidCommunicationExtras(data) {
+      return (!('contentBlocks' in data) || (data.contentBlocks is list && data.contentBlocks.size() <= 80))
+        && (!('attachments' in data) || (data.attachments is list && data.attachments.size() <= 20))
+        && (!('externalLinks' in data) || (data.externalLinks is list && data.externalLinks.size() <= 20))
+        && (!('targetAccountCategories' in data) || (data.targetAccountCategories is list && data.targetAccountCategories.size() <= 12))
+        && (!('targetStatusIds' in data) || (data.targetStatusIds is list && data.targetStatusIds.size() <= 30))
+        && (!('targetUids' in data) || (data.targetUids is list && data.targetUids.size() <= 100))
+        && (!('history' in data) || (data.history is list && data.history.size() <= 60))
+        && (!('expiryBehavior' in data) || data.expiryBehavior in ['hide', 'mark_expired'])
+        && (!('requireReadAck' in data) || data.requireReadAck is bool)
+        && isValidCommunicationProjections(data);
+    }
+
+    function isValidCommunication(data, commId) {
+      return data.keys().hasAll([
+          'commId', 'referenceCode', 'title', 'body', 'issuingAuthority',
+          'audience', 'status', 'publishedAt', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'commId', 'referenceCode', 'title', 'body', 'contentBlocks',
+          'communicationTypeId', 'communicationTypeName', 'categoryId', 'categoryName',
+          'issuingAuthority', 'issuerEntityId', 'issuerEntityName',
+          'issuerAuthorityId', 'issuerAuthorityName', 'issuerAuthorityTitle',
+          'letterheadImageUrl', 'attachments', 'externalLinks',
+          'audience', 'audienceType', 'placement', 'targetAccountCategories',
+          'targetStatusIds', 'targetUids', 'targetUserLabels',
+          'publishedForPublic', 'publishedForAllRegistered', 'publishedForCitizens',
+          'publishedTargetCategories', 'publishedTargetStatuses', 'publishedTargetUids',
+          'status', 'publishedAt', 'publishedAtISO', 'scheduledAtISO', 'scheduledAtMs',
+          'validFromISO', 'validUntilISO', 'validUntilMs', 'expiryBehavior',
+          'requireReadAck', 'reviewNotes', 'reviewedByUid', 'reviewedByName',
+          'reviewedAtISO', 'approvedByUid', 'approvedByName', 'approvedAtISO',
+          'publishedByUid', 'publishedByName', 'withdrawnAtISO', 'withdrawnByUid',
+          'archivedAtISO', 'archivedByUid', 'lastEditedByUid', 'lastEditedByName',
+          'lastEditedAtISO', 'history', 'createdByUid', 'createdByName',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.commId) && data.commId == commId
+        && data.referenceCode is string && data.referenceCode.size() >= 2 && data.referenceCode.size() <= 64
+        && data.title is string && data.title.size() >= 3 && data.title.size() <= 220
+        && data.body is string && data.body.size() >= 10 && data.body.size() <= 20000
+        && data.issuingAuthority is string && data.issuingAuthority.size() >= 2 && data.issuingAuthority.size() <= 180
+        && data.audience in ['public', 'citizens', 'all_registered', 'account_categories', 'institutional_statuses', 'specific_users']
+        && data.status in ['draft', 'pending_review', 'approved', 'scheduled', 'published', 'withdrawn', 'archived']
+        && data.publishedAt is string && data.publishedAt.size() <= 40
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && isValidCommunicationExtras(data);
+    }
+
+    function isValidCommunicationCatalogDoc(data, idKey, idVal) {
+      return data.keys().hasAll([
+          idKey, 'code', 'name', 'description', 'status',
+          'createdByUid', 'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          idKey, 'code', 'name', 'description', 'status',
+          'createdByUid', 'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data[idKey]) && data[idKey] == idVal
+        && data.code is string && data.code.size() >= 2 && data.code.size() <= 48
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
+        && data.description is string && data.description.size() <= 600
+        && data.status in ['active', 'inactive', 'archived']
+        && data.createdByUid is string && data.createdByUid.size() >= 1
+        && data.updatedByUid is string && data.updatedByUid.size() >= 1
+        && data.createdAt is timestamp && data.updatedAt is timestamp;
+    }
+
+    function isValidCommunicationAck(data, ackId) {
+      return data.keys().hasAll([
+          'ackId', 'commId', 'uid', 'displayName', 'username', 'acknowledgedAtISO', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ackId', 'commId', 'uid', 'displayName', 'username', 'acknowledgedAtISO', 'createdAt'
+        ])
+        && isValidId(data.ackId) && data.ackId == ackId
+        && isValidId(data.commId) && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() <= 120
+        && data.username is string && data.username.size() <= 40
+        && data.acknowledgedAtISO is string && data.acknowledgedAtISO.size() >= 8 && data.acknowledgedAtISO.size() <= 40
+        && data.createdAt is timestamp;
+    }
+
+    function isValidCall(data, callId) {
+      return data.keys().hasAll([
+          'callId', 'title', 'category', 'description', 'requirements',
+          'openDate', 'closeDate', 'status', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'callId', 'code', 'title', 'category', 'description', 'requirements',
+          'openDate', 'closeDate', 'evaluationDeadline', 'resultsPublishDate',
+          'status', 'visibilityScope', 'locations', 'allowedAccountCategories',
+          'responsibleBody', 'ctaLabel', 'requiresForm', 'formFields', 'formSections',
+          'evaluationCriteria', 'resultsPublished', 'resultsSummary',
+          'resultsPublishedAtISO', 'resultsPublishedByUid', 'permissions',
+          'migratedFromLegacyServiceId', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.callId) && data.callId == callId
+        && (!('code' in data) || (data.code is string && data.code.size() <= 48))
+        && data.title is string && data.title.size() >= 3 && data.title.size() <= 200
+        && data.category in ['citizenship', 'government', 'nobility', 'clergy', 'ducanes_forces', 'administrative']
+        && data.description is string && data.description.size() >= 10 && data.description.size() <= 4000
+        && data.requirements is string && data.requirements.size() <= 3000
+        && data.openDate is string && data.openDate.size() >= 4 && data.openDate.size() <= 40
+        && data.closeDate is string && data.closeDate.size() <= 40
+        && (!('evaluationDeadline' in data) || (data.evaluationDeadline is string && data.evaluationDeadline.size() <= 40))
+        && (!('resultsPublishDate' in data) || (data.resultsPublishDate is string && data.resultsPublishDate.size() <= 40))
+        && data.status in ['created', 'configured', 'enabled', 'published', 'closed', 'archived', 'draft', 'open']
+        && (!('visibilityScope' in data) || data.visibilityScope in ['public', 'member_only', 'restricted_accounts', 'admin_only'])
+        && (!('locations' in data) || (data.locations is list && data.locations.size() <= 20 && (data.locations.size() == 0 || data.locations[0] is map)))
+        && (!('allowedAccountCategories' in data) || (data.allowedAccountCategories is list && data.allowedAccountCategories.size() <= 10 && (data.allowedAccountCategories.size() == 0 || data.allowedAccountCategories[0] is string)))
+        && (!('responsibleBody' in data) || (data.responsibleBody is string && data.responsibleBody.size() <= 160))
+        && (!('ctaLabel' in data) || (data.ctaLabel is string && data.ctaLabel.size() <= 100))
+        && (!('requiresForm' in data) || data.requiresForm is bool)
+        && (!('formFields' in data) || (data.formFields is list && data.formFields.size() <= 60 && (data.formFields.size() == 0 || data.formFields[0] is map)))
+        && (!('formSections' in data) || (data.formSections is list && data.formSections.size() <= 20 && (data.formSections.size() == 0 || data.formSections[0] is map)))
+        && (!('evaluationCriteria' in data) || (data.evaluationCriteria is list && data.evaluationCriteria.size() <= 20 && (data.evaluationCriteria.size() == 0 || data.evaluationCriteria[0] is map)))
+        && (!('resultsPublished' in data) || data.resultsPublished is bool)
+        && (!('resultsSummary' in data) || (data.resultsSummary is string && data.resultsSummary.size() <= 3000))
+        && (!('resultsPublishedAtISO' in data) || (data.resultsPublishedAtISO is string && data.resultsPublishedAtISO.size() <= 40))
+        && (!('resultsPublishedByUid' in data) || (data.resultsPublishedByUid is string && data.resultsPublishedByUid.size() <= 128))
+        && (!('permissions' in data) || data.permissions is map)
+        && (!('migratedFromLegacyServiceId' in data) || (data.migratedFromLegacyServiceId is string && data.migratedFromLegacyServiceId.size() <= 128))
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data, logId) {
+      return data.keys().hasAll([
+          'logId', 'actorUid', 'actorEmail', 'action', 'module',
+          'targetCollection', 'targetId', 'summary', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'logId', 'actorUid', 'actorEmail', 'adminAccountLabel', 'adminCategory',
+          'operatorId', 'operatorName', 'operatorEmail',
+          'action', 'module', 'targetCollection', 'targetId', 'summary', 'createdAt'
+        ])
+        && isValidId(data.logId) && data.logId == logId
+        && isValidId(data.actorUid)
+        && data.actorEmail is string && data.actorEmail.size() >= 3 && data.actorEmail.size() <= 254
+        && (!('adminAccountLabel' in data) || (data.adminAccountLabel is string && data.adminAccountLabel.size() <= 120))
+        && (!('adminCategory' in data) || data.adminCategory in ['master_admin', 'technical_admin', 'governmental_admin', 'honorific_admin', 'system'])
+        && (!('operatorId' in data) || (data.operatorId is string && data.operatorId.size() <= 128))
+        && (!('operatorName' in data) || (data.operatorName is string && data.operatorName.size() <= 120))
+        && (!('operatorEmail' in data) || (data.operatorEmail is string && data.operatorEmail.size() <= 254))
+        && data.action is string && data.action.size() >= 2 && data.action.size() <= 80
+        && data.module is string && data.module.size() >= 2 && data.module.size() <= 64
+        && data.targetCollection is string && data.targetCollection.size() >= 2 && data.targetCollection.size() <= 64
+        && data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 128
+        && data.summary is string && data.summary.size() >= 2 && data.summary.size() <= 500
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPortalConfig(data, configId) {
+      return data.keys().hasAll([
+          'configId', 'institutionalSummary', 'constitutionUrl', 'constitutionTitle',
+          'constitutionStatusNote', 'fourPowers', 'anpesjSummary', 'votingInfo',
+          'coatOfArmsUrl', 'updatedByUid', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'configId', 'institutionalSummary', 'constitutionUrl', 'constitutionTitle',
+          'constitutionStatusNote', 'fourPowers', 'anpesjSummary', 'votingInfo',
+          'coatOfArmsUrl', 'designSettings', 'status', 'version', 'updatedByName',
+          'publishedAtISO', 'updatedByUid', 'updatedAt'
+        ])
+        && isValidId(data.configId) && data.configId == configId
+        && data.institutionalSummary is string && data.institutionalSummary.size() <= 3000
+        && data.constitutionUrl is string && data.constitutionUrl.size() <= 2048
+        && data.constitutionTitle is string && data.constitutionTitle.size() <= 200
+        && data.constitutionStatusNote is string && data.constitutionStatusNote.size() <= 500
+        && data.fourPowers is list && data.fourPowers.size() <= 4
+        && (data.fourPowers.size() == 0 || data.fourPowers[0] is map)
+        && data.anpesjSummary is string && data.anpesjSummary.size() <= 2000
+        && data.votingInfo is string && data.votingInfo.size() <= 2000
+        && data.coatOfArmsUrl is string && data.coatOfArmsUrl.size() <= 2048
+        && (!('designSettings' in data) || data.designSettings is map)
+        && (!('status' in data) || data.status in ['draft', 'published'])
+        && (!('version' in data) || (data.version is int && data.version >= 1 && data.version <= 10000))
+        && (!('updatedByName' in data) || (data.updatedByName is string && data.updatedByName.size() <= 160))
+        && (!('publishedAtISO' in data) || (data.publishedAtISO is string && data.publishedAtISO.size() <= 40))
+        && data.updatedByUid is string && data.updatedByUid.size() <= 128
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPortalPageConfig(data, locationKey) {
+      return data.keys().hasAll([
+          'locationKey', 'pageKey', 'subpageKey', 'pageLabel', 'subpageLabel',
+          'headerConfig', 'sections', 'replaceDefaultContent', 'status',
+          'version', 'updatedByUid', 'updatedByName', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'locationKey', 'pageKey', 'subpageKey', 'pageLabel', 'subpageLabel',
+          'headerConfig', 'sections', 'replaceDefaultContent', 'status',
+          'version', 'updatedByUid', 'updatedByName', 'publishedAtISO',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.locationKey) && data.locationKey == locationKey
+        && data.pageKey is string && data.pageKey.size() >= 1 && data.pageKey.size() <= 80
+        && data.subpageKey is string && data.subpageKey.size() <= 80
+        && data.pageLabel is string && data.pageLabel.size() >= 1 && data.pageLabel.size() <= 120
+        && data.subpageLabel is string && data.subpageLabel.size() <= 120
+        && data.headerConfig is map
+        && data.sections is list && data.sections.size() <= 40
+        && (data.sections.size() == 0 || data.sections[0] is map)
+        && data.replaceDefaultContent is bool
+        && data.status in ['draft', 'published']
+        && data.version is int && data.version >= 1 && data.version <= 10000
+        && data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128
+        && data.updatedByName is string && data.updatedByName.size() <= 160
+        && (!('publishedAtISO' in data) || (data.publishedAtISO is string && data.publishedAtISO.size() <= 40))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidIssuingActor(data, actorId) {
+      return data.keys().hasAll([
+          'actorId', 'actorType', 'code', 'name', 'officialTitle', 'holderName',
+          'parentEntityId', 'parentEntityName', 'linkedAuthorityRecordId',
+          'description', 'status', 'modificationHistory', 'createdByUid',
+          'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'actorId', 'actorType', 'code', 'name', 'officialTitle', 'holderName',
+          'parentEntityId', 'parentEntityName', 'linkedAuthorityRecordId',
+          'description', 'complementaryInfo', 'status', 'registeredAtISO',
+          'statusReason', 'statusChangedAtISO', 'statusChangedByUid',
+          'statusChangedByName', 'modificationHistory', 'createdByUid',
+          'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.actorId) && data.actorId == actorId
+        && data.actorType in ['authority', 'entity', 'institution']
+        && data.code is string && data.code.size() >= 2 && data.code.size() <= 48
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 180
+        && data.officialTitle is string && data.officialTitle.size() <= 160
+        && data.holderName is string && data.holderName.size() <= 140
+        && data.parentEntityId is string && data.parentEntityId.size() <= 128
+        && data.parentEntityName is string && data.parentEntityName.size() <= 180
+        && data.linkedAuthorityRecordId is string && data.linkedAuthorityRecordId.size() <= 128
+        && data.description is string && data.description.size() <= 2000
+        && (!('complementaryInfo' in data) || (data.complementaryInfo is string && data.complementaryInfo.size() <= 1500))
+        && data.status in ['active', 'disabled', 'suspended', 'revoked', 'archived']
+        && (!('registeredAtISO' in data) || (data.registeredAtISO is string && data.registeredAtISO.size() <= 40))
+        && (!('statusReason' in data) || (data.statusReason is string && data.statusReason.size() <= 600))
+        && (!('statusChangedAtISO' in data) || (data.statusChangedAtISO is string && data.statusChangedAtISO.size() <= 40))
+        && (!('statusChangedByUid' in data) || (data.statusChangedByUid is string && data.statusChangedByUid.size() <= 128))
+        && (!('statusChangedByName' in data) || (data.statusChangedByName is string && data.statusChangedByName.size() <= 140))
+        && data.modificationHistory is list && data.modificationHistory.size() <= 50
+        && (data.modificationHistory.size() == 0 || data.modificationHistory[0] is map)
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
+        && data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidGraphicSignature(data, signatureId) {
+      return data.keys().hasAll([
+          'signatureId', 'ownerActorId', 'ownerActorType', 'ownerName', 'ownerTitle',
+          'label', 'captureMethod', 'originalFileUrl', 'transparentPngUrl',
+          'imageDataUrl', 'storagePath', 'isCryptographic', 'status', 'validFrom',
+          'validUntil', 'usageConditions', 'allowedDocumentCategories',
+          'modificationHistory', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'signatureId', 'ownerActorId', 'ownerActorType', 'ownerName', 'ownerTitle',
+          'label', 'description', 'captureMethod', 'originalFileUrl', 'transparentPngUrl',
+          'imageDataUrl', 'storagePath', 'isCryptographic', 'status', 'validFrom',
+          'validUntil', 'usageConditions', 'allowedDocumentCategories',
+          'registeredAtISO', 'currentVersionNumber', 'graphicVersionsCount',
+          'lastGraphicReplacedAtISO', 'statusReason', 'statusChangedAtISO',
+          'suspendedAtISO', 'revokedAtISO', 'statusChangedByUid', 'statusChangedByName',
+          'modificationHistory', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.signatureId) && data.signatureId == signatureId
+        && isValidId(data.ownerActorId)
+        && data.ownerActorType in ['authority', 'entity', 'institution']
+        && data.ownerName is string && data.ownerName.size() >= 2 && data.ownerName.size() <= 180
+        && data.ownerTitle is string && data.ownerTitle.size() <= 160
+        && data.label is string && data.label.size() >= 2 && data.label.size() <= 160
+        && (!('description' in data) || (data.description is string && data.description.size() <= 1000))
+        && data.captureMethod in ['drawn_canvas', 'uploaded_cleaned']
+        && data.originalFileUrl is string && data.originalFileUrl.size() <= 2048
+        && data.transparentPngUrl is string && data.transparentPngUrl.size() <= 2048
+        && data.imageDataUrl is string && data.imageDataUrl.size() <= 350000
+        && data.storagePath is string && data.storagePath.size() <= 512
+        && data.isCryptographic == false
+        && data.status in ['active', 'disabled', 'suspended', 'revoked', 'expired', 'archived']
+        && data.validFrom is string && data.validFrom.size() <= 40
+        && data.validUntil is string && data.validUntil.size() <= 40
+        && data.usageConditions is string && data.usageConditions.size() <= 1000
+        && data.allowedDocumentCategories is list && data.allowedDocumentCategories.size() <= 10
+        && (data.allowedDocumentCategories.size() == 0 || data.allowedDocumentCategories[0] is string)
+        && (!('registeredAtISO' in data) || (data.registeredAtISO is string && data.registeredAtISO.size() <= 40))
+        && (!('currentVersionNumber' in data) || (data.currentVersionNumber is int && data.currentVersionNumber >= 1 && data.currentVersionNumber <= 1000))
+        && (!('graphicVersionsCount' in data) || (data.graphicVersionsCount is int && data.graphicVersionsCount >= 1 && data.graphicVersionsCount <= 1000))
+        && (!('lastGraphicReplacedAtISO' in data) || (data.lastGraphicReplacedAtISO is string && data.lastGraphicReplacedAtISO.size() <= 40))
+        && (!('statusReason' in data) || (data.statusReason is string && data.statusReason.size() <= 600))
+        && (!('statusChangedAtISO' in data) || (data.statusChangedAtISO is string && data.statusChangedAtISO.size() <= 40))
+        && (!('suspendedAtISO' in data) || (data.suspendedAtISO is string && data.suspendedAtISO.size() <= 40))
+        && (!('revokedAtISO' in data) || (data.revokedAtISO is string && data.revokedAtISO.size() <= 40))
+        && (!('statusChangedByUid' in data) || (data.statusChangedByUid is string && data.statusChangedByUid.size() <= 128))
+        && (!('statusChangedByName' in data) || (data.statusChangedByName is string && data.statusChangedByName.size() <= 140))
+        && data.modificationHistory is list && data.modificationHistory.size() <= 50
+        && (data.modificationHistory.size() == 0 || data.modificationHistory[0] is map)
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidInstitutionalSeal(data, sealId) {
+      return data.keys().hasAll([
+          'sealId', 'ownerActorId', 'ownerActorType', 'ownerName', 'label',
+          'purpose', 'description', 'originalFileUrl', 'transparentPngUrl',
+          'imageDataUrl', 'storagePath', 'status', 'validFrom', 'validUntil',
+          'usageConditions', 'allowedDocumentCategories', 'modificationHistory',
+          'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'sealId', 'ownerActorId', 'ownerActorType', 'ownerName', 'label',
+          'purpose', 'description', 'originalFileUrl', 'transparentPngUrl',
+          'imageDataUrl', 'storagePath', 'status', 'validFrom', 'validUntil',
+          'usageConditions', 'allowedDocumentCategories',
+          'registeredAtISO', 'currentVersionNumber', 'graphicVersionsCount',
+          'lastGraphicReplacedAtISO', 'statusReason', 'statusChangedAtISO',
+          'suspendedAtISO', 'revokedAtISO', 'statusChangedByUid', 'statusChangedByName',
+          'modificationHistory', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.sealId) && data.sealId == sealId
+        && isValidId(data.ownerActorId)
+        && data.ownerActorType in ['authority', 'entity', 'institution']
+        && data.ownerName is string && data.ownerName.size() >= 2 && data.ownerName.size() <= 180
+        && data.label is string && data.label.size() >= 2 && data.label.size() <= 160
+        && data.purpose is string && data.purpose.size() >= 2 && data.purpose.size() <= 160
+        && data.description is string && data.description.size() <= 1000
+        && data.originalFileUrl is string && data.originalFileUrl.size() <= 2048
+        && data.transparentPngUrl is string && data.transparentPngUrl.size() <= 2048
+        && data.imageDataUrl is string && data.imageDataUrl.size() <= 350000
+        && data.storagePath is string && data.storagePath.size() <= 512
+        && data.status in ['active', 'disabled', 'suspended', 'revoked', 'expired', 'archived']
+        && data.validFrom is string && data.validFrom.size() <= 40
+        && data.validUntil is string && data.validUntil.size() <= 40
+        && data.usageConditions is string && data.usageConditions.size() <= 1000
+        && data.allowedDocumentCategories is list && data.allowedDocumentCategories.size() <= 10
+        && (data.allowedDocumentCategories.size() == 0 || data.allowedDocumentCategories[0] is string)
+        && (!('registeredAtISO' in data) || (data.registeredAtISO is string && data.registeredAtISO.size() <= 40))
+        && (!('currentVersionNumber' in data) || (data.currentVersionNumber is int && data.currentVersionNumber >= 1 && data.currentVersionNumber <= 1000))
+        && (!('graphicVersionsCount' in data) || (data.graphicVersionsCount is int && data.graphicVersionsCount >= 1 && data.graphicVersionsCount <= 1000))
+        && (!('lastGraphicReplacedAtISO' in data) || (data.lastGraphicReplacedAtISO is string && data.lastGraphicReplacedAtISO.size() <= 40))
+        && (!('statusReason' in data) || (data.statusReason is string && data.statusReason.size() <= 600))
+        && (!('statusChangedAtISO' in data) || (data.statusChangedAtISO is string && data.statusChangedAtISO.size() <= 40))
+        && (!('suspendedAtISO' in data) || (data.suspendedAtISO is string && data.suspendedAtISO.size() <= 40))
+        && (!('revokedAtISO' in data) || (data.revokedAtISO is string && data.revokedAtISO.size() <= 40))
+        && (!('statusChangedByUid' in data) || (data.statusChangedByUid is string && data.statusChangedByUid.size() <= 128))
+        && (!('statusChangedByName' in data) || (data.statusChangedByName is string && data.statusChangedByName.size() <= 140))
+        && data.modificationHistory is list && data.modificationHistory.size() <= 50
+        && (data.modificationHistory.size() == 0 || data.modificationHistory[0] is map)
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidIssuingResourceVersion(data, versionId) {
+      return data.keys().hasAll([
+          'versionId', 'resourceType', 'resourceId', 'ownerActorId',
+          'versionNumber', 'captureMethod', 'originalFileUrl',
+          'transparentPngUrl', 'imageDataUrl', 'storagePath', 'reason',
+          'createdByUid', 'createdByName', 'createdAtISO', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'versionId', 'resourceType', 'resourceId', 'ownerActorId',
+          'versionNumber', 'captureMethod', 'originalFileUrl',
+          'transparentPngUrl', 'imageDataUrl', 'storagePath', 'reason',
+          'createdByUid', 'createdByName', 'createdAtISO', 'createdAt'
+        ])
+        && isValidId(data.versionId) && data.versionId == versionId
+        && data.resourceType in ['signature', 'seal']
+        && isValidId(data.resourceId)
+        && isValidId(data.ownerActorId)
+        && data.versionNumber is int && data.versionNumber >= 1 && data.versionNumber <= 1000
+        && data.captureMethod in ['drawn_canvas', 'uploaded_cleaned']
+        && data.originalFileUrl is string && data.originalFileUrl.size() <= 2048
+        && data.transparentPngUrl is string && data.transparentPngUrl.size() <= 2048
+        && data.imageDataUrl is string && data.imageDataUrl.size() <= 350000
+        && data.storagePath is string && data.storagePath.size() <= 512
+        && data.reason is string && data.reason.size() <= 600
+        && isValidId(data.createdByUid)
+        && data.createdByName is string && data.createdByName.size() <= 140
+        && data.createdAtISO is string && data.createdAtISO.size() >= 8 && data.createdAtISO.size() <= 40
+        && data.createdAt is timestamp;
+    }
+
+    function isValidIssuingCenterHistory(data, entryId) {
+      return data.keys().hasAll([
+          'entryId', 'resourceType', 'resourceId', 'resourceLabel',
+          'ownerActorId', 'ownerActorName', 'operation', 'timestampISO',
+          'adminAccountUid', 'adminAccountLabel', 'operatorName', 'operatorEmail',
+          'reason', 'previousStatus', 'newStatus', 'details', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'entryId', 'resourceType', 'resourceId', 'resourceLabel',
+          'ownerActorId', 'ownerActorName', 'operation', 'timestampISO',
+          'adminAccountUid', 'adminAccountLabel', 'operatorName', 'operatorEmail',
+          'reason', 'previousStatus', 'newStatus', 'details', 'createdAt'
+        ])
+        && isValidId(data.entryId) && data.entryId == entryId
+        && data.resourceType in ['actor', 'signature', 'seal']
+        && data.resourceId is string && data.resourceId.size() >= 1 && data.resourceId.size() <= 128
+        && data.resourceLabel is string && data.resourceLabel.size() >= 1 && data.resourceLabel.size() <= 200
+        && data.ownerActorId is string && data.ownerActorId.size() <= 128
+        && data.ownerActorName is string && data.ownerActorName.size() <= 200
+        && data.operation in ['create', 'update', 'image_replace', 'owner_change', 'disable', 'suspend', 'reactivate', 'revoke', 'archive', 'delete']
+        && data.timestampISO is string && data.timestampISO.size() >= 8 && data.timestampISO.size() <= 40
+        && isValidId(data.adminAccountUid)
+        && data.adminAccountLabel is string && data.adminAccountLabel.size() <= 160
+        && data.operatorName is string && data.operatorName.size() <= 140
+        && data.operatorEmail is string && data.operatorEmail.size() <= 254
+        && data.reason is string && data.reason.size() <= 600
+        && data.previousStatus is string && data.previousStatus.size() <= 40
+        && data.newStatus is string && data.newStatus.size() <= 40
+        && data.details is string && data.details.size() <= 1500
+        && data.createdAt is timestamp;
+    }
+
+    function isValidDocumentService(data, serviceId) {
+      return data.keys().hasAll([
+          'serviceId', 'code', 'name', 'category', 'shortDescription', 'eyebrow',
+          'ctaLabel', 'visibilityScope', 'locations', 'allowedAccountCategories',
+          'status', 'generalRules', 'issuerEntityId', 'issuerEntityName',
+          'issuerAuthorityId', 'issuerAuthorityName', 'issuerAuthorityTitle',
+          'requiresForm', 'formFields', 'templateConfig', 'emissionConfig',
+          'servicePermissions', 'orderIndex', 'createdByUid', 'updatedByUid',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'serviceId', 'code', 'name', 'category', 'categories', 'needsCategoryReview',
+          'shortDescription', 'eyebrow',
+          'ctaLabel', 'visibilityScope', 'locations', 'allowedAccountCategories', 'requiredStatusIds',
+          'status', 'generalRules', 'issuerEntityId', 'issuerEntityName',
+          'issuerAuthorityId', 'issuerAuthorityName', 'issuerAuthorityTitle',
+          'requiresForm', 'formFields', 'formSections', 'folioConfig',
+          'templateConfig', 'emissionConfig',
+          'servicePermissions', 'migratedFromLegacyServiceId', 'archivedAtISO', 'archivedByUid',
+          'orderIndex', 'createdByUid', 'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.serviceId) && data.serviceId == serviceId
+        && data.code is string && data.code.size() >= 2 && data.code.size() <= 48
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 180
+        && data.category in ['civil', 'political', 'diplomatic', 'military', 'noble', 'religious', 'royal', 'citizen_credential', 'certificate', 'resolution', 'clergy', 'institutional']
+        && (!('categories' in data) || (data.categories is list && data.categories.size() <= 7 && (data.categories.size() == 0 || data.categories[0] is string)))
+        && (!('needsCategoryReview' in data) || data.needsCategoryReview is bool)
+        && data.shortDescription is string && data.shortDescription.size() >= 5 && data.shortDescription.size() <= 1200
+        && data.eyebrow is string && data.eyebrow.size() <= 80
+        && data.ctaLabel is string && data.ctaLabel.size() >= 2 && data.ctaLabel.size() <= 100
+        && data.visibilityScope in ['public', 'member_only', 'admin_only']
+        && data.locations is list && data.locations.size() <= 20
+        && (data.locations.size() == 0 || data.locations[0] is map)
+        && data.allowedAccountCategories is list && data.allowedAccountCategories.size() <= 10
+        && (data.allowedAccountCategories.size() == 0 || data.allowedAccountCategories[0] is string)
+        && (!('requiredStatusIds' in data) || (data.requiredStatusIds is list && data.requiredStatusIds.size() <= 15 && (data.requiredStatusIds.size() == 0 || data.requiredStatusIds[0] is string)))
+        && data.status in ['created', 'configured', 'enabled', 'published', 'disabled', 'archived']
+        && data.generalRules is string && data.generalRules.size() <= 2000
+        && data.issuerEntityId is string && data.issuerEntityId.size() <= 128
+        && data.issuerEntityName is string && data.issuerEntityName.size() <= 180
+        && data.issuerAuthorityId is string && data.issuerAuthorityId.size() <= 128
+        && data.issuerAuthorityName is string && data.issuerAuthorityName.size() <= 180
+        && data.issuerAuthorityTitle is string && data.issuerAuthorityTitle.size() <= 160
+        && data.requiresForm is bool
+        && data.formFields is list && data.formFields.size() <= 60
+        && (data.formFields.size() == 0 || data.formFields[0] is map)
+        && (!('formSections' in data) || (data.formSections is list && data.formSections.size() <= 20 && (data.formSections.size() == 0 || data.formSections[0] is map)))
+        && (!('folioConfig' in data) || data.folioConfig is map)
+        && data.templateConfig is map
+        && data.emissionConfig is map
+        && data.servicePermissions is map
+        && (!('migratedFromLegacyServiceId' in data) || (data.migratedFromLegacyServiceId is string && data.migratedFromLegacyServiceId.size() <= 128))
+        && (!('archivedAtISO' in data) || (data.archivedAtISO is string && data.archivedAtISO.size() <= 40))
+        && (!('archivedByUid' in data) || (data.archivedByUid is string && data.archivedByUid.size() <= 128))
+        && data.orderIndex is number
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
+        && data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDocumentCounter(data, counterId) {
+      return data.keys().hasAll(['serviceId', 'prefix', 'counter', 'year', 'updatedByUid', 'updatedAtISO'])
+        && data.keys().hasOnly(['serviceId', 'prefix', 'counter', 'year', 'updatedByUid', 'updatedAtISO'])
+        && isValidId(data.serviceId) && data.serviceId == counterId
+        && data.prefix is string && data.prefix.size() >= 1 && data.prefix.size() <= 48
+        && data.counter is int && data.counter >= 0
+        && data.year is int && data.year >= 2000 && data.year <= 2200
+        && data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128
+        && data.updatedAtISO is string && data.updatedAtISO.size() <= 40;
+    }
+
+    function isValidDownloadableDocument(data, docId) {
+      return data.keys().hasAll([
+          'docId', 'title', 'description', 'categories', 'category', 'publicNote',
+          'sourceMode', 'status', 'versionNumber', 'folio', 'verificationCode',
+          'sha256Checksum', 'targetPageKey', 'targetPageLabel', 'targetSubpageKey',
+          'targetSubpageLabel', 'issuerEntityId', 'issuerEntityName', 'issuerAuthorityId',
+          'issuerAuthorityName', 'issuerAuthorityTitle', 'templateConfig', 'uploadedPdfMeta',
+          'fileUrl', 'storagePath', 'inlineBlobDocId', 'renderedSnapshot', 'isPublic',
+          'createdByUid', 'createdByEmail', 'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'docId', 'title', 'description', 'categories', 'category', 'publicNote',
+          'sourceMode', 'status', 'versionNumber', 'folio', 'verificationCode',
+          'sha256Checksum', 'targetPageKey', 'targetPageLabel', 'targetSubpageKey',
+          'targetSubpageLabel', 'issuerEntityId', 'issuerEntityName', 'issuerAuthorityId',
+          'issuerAuthorityName', 'issuerAuthorityTitle', 'templateConfig', 'uploadedPdfMeta',
+          'fileUrl', 'storagePath', 'inlineBlobDocId', 'renderedSnapshot', 'isPublic',
+          'replacesDocumentId', 'replacesFolio', 'replacedByDocumentId', 'replacedByFolio',
+          'supersededAtISO', 'supersededByUid', 'issuedAtISO', 'issueDate',
+          'issuedByUid', 'issuedByName', 'issuedByEmail', 'officeRecordId',
+          'createdByUid', 'createdByEmail', 'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.docId) && data.docId == docId
+        && data.title is string && data.title.size() >= 3 && data.title.size() <= 200
+        && data.description is string && data.description.size() <= 1500
+        && data.categories is list && data.categories.size() >= 1 && data.categories.size() <= 7
+        && (data.categories.size() == 0 || data.categories[0] is string)
+        && data.category in ['civil', 'political', 'diplomatic', 'military', 'noble', 'religious', 'royal', 'institutional']
+        && data.publicNote is string && data.publicNote.size() <= 600
+        && data.sourceMode in ['design', 'upload']
+        && data.status in ['draft', 'active', 'superseded', 'revoked']
+        && data.versionNumber is int && data.versionNumber >= 1 && data.versionNumber <= 1000
+        && data.folio is string && data.folio.size() <= 64
+        && data.verificationCode is string && data.verificationCode.size() <= 64
+        && data.sha256Checksum is string && data.sha256Checksum.size() <= 128
+        && data.targetPageKey is string && data.targetPageKey.size() >= 1 && data.targetPageKey.size() <= 80
+        && data.targetPageLabel is string && data.targetPageLabel.size() <= 120
+        && data.targetSubpageKey is string && data.targetSubpageKey.size() <= 80
+        && data.targetSubpageLabel is string && data.targetSubpageLabel.size() <= 120
+        && data.issuerEntityId is string && data.issuerEntityId.size() <= 128
+        && data.issuerEntityName is string && data.issuerEntityName.size() <= 180
+        && data.issuerAuthorityId is string && data.issuerAuthorityId.size() <= 128
+        && data.issuerAuthorityName is string && data.issuerAuthorityName.size() <= 180
+        && data.issuerAuthorityTitle is string && data.issuerAuthorityTitle.size() <= 160
+        && data.templateConfig is map
+        && (data.uploadedPdfMeta == null || data.uploadedPdfMeta is map)
+        && data.fileUrl is string && data.fileUrl.size() <= 2048
+        && data.storagePath is string && data.storagePath.size() <= 512
+        && data.inlineBlobDocId is string && data.inlineBlobDocId.size() <= 128
+        && (data.renderedSnapshot == null || data.renderedSnapshot is map)
+        && data.isPublic is bool
+        && (!('replacesDocumentId' in data) || (data.replacesDocumentId is string && data.replacesDocumentId.size() <= 128))
+        && (!('replacesFolio' in data) || (data.replacesFolio is string && data.replacesFolio.size() <= 64))
+        && (!('replacedByDocumentId' in data) || (data.replacedByDocumentId is string && data.replacedByDocumentId.size() <= 128))
+        && (!('replacedByFolio' in data) || (data.replacedByFolio is string && data.replacedByFolio.size() <= 64))
+        && (!('supersededAtISO' in data) || (data.supersededAtISO is string && data.supersededAtISO.size() <= 40))
+        && (!('supersededByUid' in data) || (data.supersededByUid is string && data.supersededByUid.size() <= 128))
+        && (!('issuedAtISO' in data) || (data.issuedAtISO is string && data.issuedAtISO.size() <= 40))
+        && (!('issueDate' in data) || (data.issueDate is string && data.issueDate.size() <= 40))
+        && (!('issuedByUid' in data) || (data.issuedByUid is string && data.issuedByUid.size() <= 128))
+        && (!('issuedByName' in data) || (data.issuedByName is string && data.issuedByName.size() <= 120))
+        && (!('issuedByEmail' in data) || (data.issuedByEmail is string && data.issuedByEmail.size() <= 254))
+        && (!('officeRecordId' in data) || (data.officeRecordId is string && data.officeRecordId.size() <= 128))
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
+        && data.createdByEmail is string && data.createdByEmail.size() >= 3 && data.createdByEmail.size() <= 254
+        && data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDownloadableDocumentFile(data, blobId) {
+      return data.keys().hasAll([
+          'blobId', 'docId', 'fileName', 'contentType', 'fileSize',
+          'sha256Checksum', 'base64Data', 'isPublic', 'createdByUid', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'blobId', 'docId', 'fileName', 'contentType', 'fileSize',
+          'sha256Checksum', 'base64Data', 'isPublic', 'createdByUid', 'createdAt'
+        ])
+        && isValidId(data.blobId) && data.blobId == blobId
+        && isValidId(data.docId)
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 160
+        && data.contentType == 'application/pdf'
+        && data.fileSize is int && data.fileSize >= 1 && data.fileSize <= 600000
+        && data.sha256Checksum is string && data.sha256Checksum.size() <= 128
+        && data.base64Data is string && data.base64Data.size() >= 10 && data.base64Data.size() <= 900000
+        && data.isPublic is bool
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
+        && data.createdAt is timestamp;
+    }
+
+    function isValidInstitutionalDocCategory(data, categoryId) {
+      return data.keys().hasAll([
+          'categoryId', 'code', 'name', 'description', 'isActive',
+          'createdByUid', 'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'categoryId', 'code', 'name', 'description', 'isActive',
+          'createdByUid', 'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.categoryId) && data.categoryId == categoryId
+        && data.code is string && data.code.size() >= 2 && data.code.size() <= 48
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
+        && data.description is string && data.description.size() <= 600
+        && data.isActive is bool
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
+        && data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidInstitutionalDocType(data, typeId) {
+      return data.keys().hasAll([
+          'typeId', 'code', 'name', 'description', 'status',
+          'allowedCategoryIds', 'complementaryInfo', 'folioConfig',
+          'allowedEntityIds', 'allowedAuthorityIds', 'otherParams',
+          'createdByUid', 'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'typeId', 'code', 'name', 'description', 'status',
+          'allowedCategoryIds', 'complementaryInfo', 'folioConfig',
+          'allowedEntityIds', 'allowedAuthorityIds', 'otherParams',
+          'migratedLegacyKind', 'modificationHistory',
+          'createdByUid', 'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.typeId) && data.typeId == typeId
+        && data.code is string && data.code.size() >= 2 && data.code.size() <= 48
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 160
+        && data.description is string && data.description.size() <= 1200
+        && data.status in ['active', 'inactive', 'archived']
+        && data.allowedCategoryIds is list && data.allowedCategoryIds.size() <= 40
+        && (data.allowedCategoryIds.size() == 0 || data.allowedCategoryIds[0] is string)
+        && data.complementaryInfo is string && data.complementaryInfo.size() <= 2000
+        && data.folioConfig is map
+        && data.allowedEntityIds is list && data.allowedEntityIds.size() <= 50
+        && (data.allowedEntityIds.size() == 0 || data.allowedEntityIds[0] is string)
+        && data.allowedAuthorityIds is list && data.allowedAuthorityIds.size() <= 100
+        && (data.allowedAuthorityIds.size() == 0 || data.allowedAuthorityIds[0] is string)
+        && data.otherParams is map
+        && (!('migratedLegacyKind' in data) || (data.migratedLegacyKind is string && data.migratedLegacyKind.size() <= 48))
+        && (!('modificationHistory' in data) || (data.modificationHistory is list && data.modificationHistory.size() <= 80 && (data.modificationHistory.size() == 0 || data.modificationHistory[0] is map)))
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
+        && data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidInstitutionalDocCounter(data, counterId) {
+      return data.keys().hasAll(['typeId', 'prefix', 'counter', 'year', 'updatedByUid', 'updatedAtISO'])
+        && data.keys().hasOnly(['typeId', 'prefix', 'counter', 'year', 'updatedByUid', 'updatedAtISO'])
+        && isValidId(data.typeId) && data.typeId == counterId
+        && data.prefix is string && data.prefix.size() >= 1 && data.prefix.size() <= 48
+        && data.counter is int && data.counter >= 0
+        && data.year is int && data.year >= 2000 && data.year <= 2200
+        && data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128
+        && data.updatedAtISO is string && data.updatedAtISO.size() <= 40;
+    }
+
+    function isValidInstitutionalDocumentMeta(data) {
+      return data.issuerEntityId is string && data.issuerEntityId.size() <= 128
+        && data.issuerEntityName is string && data.issuerEntityName.size() <= 180
+        && data.issuerAuthorityId is string && data.issuerAuthorityId.size() <= 128
+        && data.issuerAuthorityName is string && data.issuerAuthorityName.size() <= 180
+        && data.issuerAuthorityTitle is string && data.issuerAuthorityTitle.size() <= 160
+        && data.issueDate is string && data.issueDate.size() >= 4 && data.issueDate.size() <= 40
+        && data.isHistoricalDate is bool
+        && data.historicalDateNote is string && data.historicalDateNote.size() <= 400
+        && data.incorporatedAtISO is string && data.incorporatedAtISO.size() <= 40
+        && data.creationMode in ['upload', 'design']
+        && (data.uploadedPdfMeta == null || data.uploadedPdfMeta is map)
+        && data.fileUrl is string && data.fileUrl.size() <= 2048
+        && data.storagePath is string && data.storagePath.size() <= 512
+        && data.inlineBlobDocId is string && data.inlineBlobDocId.size() <= 128
+        && (data.templateConfig == null || data.templateConfig is map)
+        && data.designVersion is int && data.designVersion >= 0 && data.designVersion <= 1000
+        && (data.renderedSnapshot == null || data.renderedSnapshot is map)
+        && data.status in ['draft', 'pending_publication', 'published', 'archived', 'revoked']
+        && data.visibility in ['public', 'restricted_auth', 'admin_only']
+        && data.isPublic is bool
+        && data.isPublic == (data.status == 'published' && data.visibility == 'public')
+        && data.targetPageKey is string && data.targetPageKey.size() <= 80
+        && data.targetPageLabel is string && data.targetPageLabel.size() <= 120
+        && data.targetSubpageKey is string && data.targetSubpageKey.size() <= 80
+        && data.targetSubpageLabel is string && data.targetSubpageLabel.size() <= 120
+        && data.officeRecordId is string && data.officeRecordId.size() <= 128
+        && (!('replacesDocumentId' in data) || (data.replacesDocumentId is string && data.replacesDocumentId.size() <= 128))
+        && (!('replacesFolio' in data) || (data.replacesFolio is string && data.replacesFolio.size() <= 64))
+        && (!('replacedByDocumentId' in data) || (data.replacedByDocumentId is string && data.replacedByDocumentId.size() <= 128))
+        && (!('replacedByFolio' in data) || (data.replacedByFolio is string && data.replacedByFolio.size() <= 64))
+        && (!('legacyOrigin' in data) || (data.legacyOrigin is string && data.legacyOrigin.size() <= 48))
+        && (!('legacyOriginId' in data) || (data.legacyOriginId is string && data.legacyOriginId.size() <= 128))
+        && (!('publishedAtISO' in data) || (data.publishedAtISO is string && data.publishedAtISO.size() <= 40))
+        && (!('publishedByUid' in data) || (data.publishedByUid is string && data.publishedByUid.size() <= 128))
+        && (!('publishedByName' in data) || (data.publishedByName is string && data.publishedByName.size() <= 120))
+        && data.changeHistory is list && data.changeHistory.size() <= 100
+        && (data.changeHistory.size() == 0 || data.changeHistory[0] is map)
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
+        && data.createdByEmail is string && data.createdByEmail.size() >= 3 && data.createdByEmail.size() <= 254
+        && data.createdByName is string && data.createdByName.size() <= 120
+        && data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidInstitutionalDocument(data, docId) {
+      return data.keys().hasAll([
+          'docId', 'typeId', 'typeCodeSnapshot', 'typeNameSnapshot', 'title',
+          'description', 'complementaryInfo', 'folio', 'folioIsCustom',
+          'verificationCode', 'sha256Checksum', 'categoryIds', 'categoryNamesSnapshot',
+          'issuerEntityId', 'issuerEntityName', 'issuerAuthorityId',
+          'issuerAuthorityName', 'issuerAuthorityTitle', 'issueDate',
+          'isHistoricalDate', 'historicalDateNote', 'incorporatedAtISO',
+          'creationMode', 'uploadedPdfMeta', 'fileUrl', 'storagePath',
+          'inlineBlobDocId', 'templateConfig', 'designVersion', 'renderedSnapshot',
+          'status', 'visibility', 'isPublic', 'targetPageKey', 'targetPageLabel',
+          'targetSubpageKey', 'targetSubpageLabel', 'officeRecordId',
+          'changeHistory', 'createdByUid', 'createdByEmail', 'createdByName',
+          'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'docId', 'typeId', 'typeCodeSnapshot', 'typeNameSnapshot', 'title',
+          'description', 'complementaryInfo', 'folio', 'folioIsCustom',
+          'verificationCode', 'sha256Checksum', 'categoryIds', 'categoryNamesSnapshot',
+          'issuerEntityId', 'issuerEntityName', 'issuerAuthorityId',
+          'issuerAuthorityName', 'issuerAuthorityTitle', 'issueDate',
+          'isHistoricalDate', 'historicalDateNote', 'incorporatedAtISO',
+          'creationMode', 'uploadedPdfMeta', 'fileUrl', 'storagePath',
+          'inlineBlobDocId', 'templateConfig', 'designVersion', 'renderedSnapshot',
+          'status', 'visibility', 'isPublic', 'targetPageKey', 'targetPageLabel',
+          'targetSubpageKey', 'targetSubpageLabel', 'officeRecordId',
+          'replacesDocumentId', 'replacesFolio', 'replacedByDocumentId', 'replacedByFolio',
+          'legacyOrigin', 'legacyOriginId', 'publishedAtISO', 'publishedByUid',
+          'publishedByName', 'changeHistory', 'createdByUid', 'createdByEmail',
+          'createdByName', 'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.docId) && data.docId == docId
+        && isValidId(data.typeId)
+        && data.typeCodeSnapshot is string && data.typeCodeSnapshot.size() <= 48
+        && data.typeNameSnapshot is string && data.typeNameSnapshot.size() <= 160
+        && data.title is string && data.title.size() >= 3 && data.title.size() <= 240
+        && data.description is string && data.description.size() <= 2500
+        && data.complementaryInfo is string && data.complementaryInfo.size() <= 2500
+        && data.folio is string && data.folio.size() >= 2 && data.folio.size() <= 64
+        && data.folioIsCustom is bool
+        && data.verificationCode is string && data.verificationCode.size() <= 64
+        && data.sha256Checksum is string && data.sha256Checksum.size() <= 128
+        && data.categoryIds is list && data.categoryIds.size() >= 1 && data.categoryIds.size() <= 20
+        && (data.categoryIds.size() == 0 || data.categoryIds[0] is string)
+        && data.categoryNamesSnapshot is list && data.categoryNamesSnapshot.size() <= 20
+        && (data.categoryNamesSnapshot.size() == 0 || data.categoryNamesSnapshot[0] is string)
+        && isValidInstitutionalDocumentMeta(data);
+    }
+
+    function isValidInstitutionalDocumentFile(data, blobId) {
+      return data.keys().hasAll([
+          'blobId', 'docId', 'fileName', 'contentType', 'fileSize',
+          'sha256Checksum', 'base64Data', 'visibility', 'isPublished',
+          'isPublic', 'createdByUid', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'blobId', 'docId', 'fileName', 'contentType', 'fileSize',
+          'sha256Checksum', 'base64Data', 'visibility', 'isPublished',
+          'isPublic', 'createdByUid', 'createdAt'
+        ])
+        && isValidId(data.blobId) && data.blobId == blobId
+        && isValidId(data.docId)
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 160
+        && data.contentType == 'application/pdf'
+        && data.fileSize is int && data.fileSize >= 1 && data.fileSize <= 600000
+        && data.sha256Checksum is string && data.sha256Checksum.size() <= 128
+        && data.base64Data is string && data.base64Data.size() >= 10 && data.base64Data.size() <= 900000
+        && data.visibility in ['public', 'restricted_auth', 'admin_only']
+        && data.isPublished is bool
+        && data.isPublic is bool
+        && data.isPublic == (data.isPublished == true && data.visibility == 'public')
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
+        && data.createdAt is timestamp;
+    }
+
+    function isValidInstitutionalService(data, serviceId) {
+      return data.keys().hasAll([
+          'serviceId', 'code', 'title', 'section', 'applicationType',
+          'targetPath', 'ctaLabel', 'eyebrow', 'summary', 'requirementsNote',
+          'responsibleBody', 'availabilityStatus', 'isPubliclyVisible',
+          'orderIndex', 'updatedByUid', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'serviceId', 'code', 'title', 'section', 'applicationType',
+          'targetPath', 'ctaLabel', 'eyebrow', 'summary', 'requirementsNote',
+          'responsibleBody', 'availabilityStatus', 'isPubliclyVisible',
+          'orderIndex', 'updatedByUid', 'updatedAt'
+        ])
+        && isValidId(data.serviceId) && data.serviceId == serviceId && data.serviceId != 'svc_public_verification'
+        && data.code is string && data.code.size() >= 2 && data.code.size() <= 48
+        && data.title is string && data.title.size() >= 3 && data.title.size() <= 160
+        && data.section in ['ciudadania', 'nobleza', 'clero', 'fuerzas-ducanes', 'general']
+        && data.applicationType in ['citizenship', 'identity_correction', 'documentation', 'nobility', 'clergy', 'ducanes_forces', 'call_submission', 'general']
+        && data.targetPath is string && data.targetPath.size() >= 1 && data.targetPath.size() <= 260
+        && data.ctaLabel is string && data.ctaLabel.size() >= 2 && data.ctaLabel.size() <= 100
+        && data.eyebrow is string && data.eyebrow.size() <= 80
+        && data.summary is string && data.summary.size() >= 5 && data.summary.size() <= 1200
+        && data.requirementsNote is string && data.requirementsNote.size() <= 1000
+        && data.responsibleBody is string && data.responsibleBody.size() <= 160
+        && data.availabilityStatus in ['available', 'limited', 'suspended']
+        && data.isPubliclyVisible is bool
+        && data.orderIndex is number
+        && data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128
+        && data.updatedAt is timestamp;
+    }
+
+    // 4. Connectivity Check Document
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // 4B. System Initial Setup & Recovery Control
+    match /systemSetup/{setupId} {
+      allow get: if isValidId(setupId) && (
+        setupId == 'publicStatus' ||
+        (setupId == 'adminBootstrap' && isMasterAdmin())
+      );
+      allow list: if false;
+
+      allow create: if isValidId(setupId) && (
+        (
+          setupId == 'publicStatus' &&
+          isValidSystemSetupPublicStatus(incoming(), setupId) &&
+          incoming().updatedAt == request.time &&
+          (
+            isMasterAdmin() ||
+            (
+              isInitialOwnerEmail() &&
+              !exists(/databases/$(database)/documents/systemSetup/publicStatus) &&
+              getAfter(/databases/$(database)/documents/systemSetup/adminBootstrap).data.setupLocked == true
+            )
+          )
+        ) ||
+        (
+          setupId == 'adminBootstrap' &&
+          isInitialOwnerEmail() &&
+          !setupExists() &&
+          isValidAdminBootstrap(incoming(), setupId) &&
+          incoming().setupLocked == true &&
+          incoming().masterAdminUid == request.auth.uid &&
+          incoming().updatedAt == request.time &&
+          getAfter(/databases/$(database)/documents/admins/$(request.auth.uid)).data.roleLevel == 'master_admin' &&
+          getAfter(/databases/$(database)/documents/admins/$(request.auth.uid)).data.isActive == true
+        )
+      );
+
+      allow update: if isValidId(setupId) && (
+        (
+          setupId == 'publicStatus' &&
+          isMasterAdmin() &&
+          isValidSystemSetupPublicStatus(incoming(), setupId) &&
+          incoming().setupLocked == true &&
+          incoming().updatedAt == request.time
+        ) ||
+        (
+          setupId == 'adminBootstrap' &&
+          isValidAdminBootstrap(incoming(), setupId) &&
+          incoming().setupId == existing().setupId &&
+          incoming().setupLocked == true &&
+          incoming().initializedAtISO == existing().initializedAtISO &&
+          incoming().updatedAt == request.time &&
+          (
+            isMasterAdmin() ||
+            (
+              isVerified() &&
+              existing().recoveryEnabled == true &&
+              existing().recoveryEmail.size() >= 3 &&
+              request.auth.token.email.lower() == existing().recoveryEmail.lower() &&
+              incoming().masterAdminUid == request.auth.uid &&
+              getAfter(/databases/$(database)/documents/admins/$(request.auth.uid)).data.roleLevel == 'master_admin'
+            )
+          )
+        )
+      );
+
+      allow delete: if false;
+    }
+
+    // 5. User Accounts Collection (PII isolated)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (
+        isOwner(userId) || isMasterAdmin() || hasModule('applications') || hasModule('registry') || hasModule('statuses') || hasModule('settings') || hasModule('documents') || hasModule('documentary_office')
+      );
+      allow list: if isMasterAdmin() || hasModule('applications') || hasModule('registry') || hasModule('statuses') || hasModule('settings') || hasModule('documents') || hasModule('documentary_office');
+
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && !adminExists()
+        && isValidUserAccount(incoming(), userId)
+        && incoming().uid == request.auth.uid
+        && incoming().email == request.auth.token.email
+        && incoming().accountCategory == 'registered_user'
+        && incoming().isCitizen == false
+        && incoming().legalNameVerified == false
+        && incoming().citizenRecordId == ''
+        && incoming().institutionalStatusId == ''
+        && (!('institutionalStatusIds' in incoming()) || incoming().institutionalStatusIds.size() == 0)
+        && incoming().allowedDocTiers.size() == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(userId)
+        && isValidUserAccount(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (hasModule('applications') || hasModule('registry') || hasModule('statuses') || hasModule('settings')) ||
+          (
+            (hasModule('documents') || hasModule('documentary_office'))
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'institutionalStatusId', 'institutionalStatusIds',
+              'institutionalStatusLabel', 'allowedDocTiers', 'updatedAt'
+            ])
+            && incoming().accountCategory == existing().accountCategory
+            && incoming().isCitizen == existing().isCitizen
+            && incoming().legalNameVerified == existing().legalNameVerified
+            && incoming().citizenRecordId == existing().citizenRecordId
+            && incoming().displayName == existing().displayName
+            && incoming().username == existing().username
+          ) ||
+          (
+            isOwner(userId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['username', 'avatarPreset', 'emailNotifications', 'displayName', 'updatedAt'])
+            && incoming().accountCategory == existing().accountCategory
+            && incoming().isCitizen == existing().isCitizen
+            && incoming().legalNameVerified == existing().legalNameVerified
+            && incoming().citizenRecordId == existing().citizenRecordId
+            && incoming().institutionalStatusId == existing().institutionalStatusId
+            && incoming().institutionalStatusLabel == existing().institutionalStatusLabel
+            && incoming().allowedDocTiers == existing().allowedDocTiers
+            && (
+              (!('institutionalStatusIds' in incoming()) && !('institutionalStatusIds' in existing())) ||
+              ('institutionalStatusIds' in incoming() && 'institutionalStatusIds' in existing() && incoming().institutionalStatusIds == existing().institutionalStatusIds)
+            )
+            && (existing().legalNameVerified == false || incoming().displayName == existing().displayName)
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // 6. Admin RBAC Collection (Strict 3-Category Enforcement)
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isMasterAdmin());
+      allow list: if isMasterAdmin();
+
+      allow create: if isValidId(userId)
+        && isValidAdminRegistry(incoming(), userId)
+        && incoming().grantedAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isMasterAdmin() ||
+          (
+            isInitialOwnerEmail() &&
+            !setupExists() &&
+            userId == request.auth.uid &&
+            incoming().roleLevel == 'master_admin' &&
+            incoming().adminCategory == 'master_admin' &&
+            incoming().isActive == true &&
+            incoming().grantedByUid == request.auth.uid &&
+            getAfter(/databases/$(database)/documents/systemSetup/adminBootstrap).data.setupLocked == true &&
+            getAfter(/databases/$(database)/documents/systemSetup/adminBootstrap).data.masterAdminUid == request.auth.uid
+          ) ||
+          (
+            isVerified() &&
+            setupExists() &&
+            userId == request.auth.uid &&
+            setupData().recoveryEnabled == true &&
+            setupData().recoveryEmail.size() >= 3 &&
+            request.auth.token.email.lower() == setupData().recoveryEmail.lower() &&
+            incoming().roleLevel == 'master_admin' &&
+            incoming().adminCategory == 'master_admin' &&
+            incoming().isActive == true &&
+            getAfter(/databases/$(database)/documents/systemSetup/adminBootstrap).data.masterAdminUid == request.auth.uid
+          )
+        );
+
+      allow update: if isValidId(userId)
+        && isValidAdminRegistry(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().grantedAt == existing().grantedAt
+        && incoming().updatedAt == request.time
+        && (
+          (isMasterAdmin() && !(userId == request.auth.uid && (!incoming().isActive || !isMasterCategory(incoming())))) ||
+          (
+            isVerified() &&
+            setupExists() &&
+            userId == request.auth.uid &&
+            setupData().recoveryEnabled == true &&
+            setupData().recoveryEmail.size() >= 3 &&
+            request.auth.token.email.lower() == setupData().recoveryEmail.lower() &&
+            incoming().roleLevel == 'master_admin' &&
+            incoming().adminCategory == 'master_admin' &&
+            incoming().isActive == true
+          )
+        );
+
+      allow delete: if isValidId(userId) && isMasterAdmin() && userId != request.auth.uid;
+    }
+
+    // 7. Citizens Registry Collection
+    match /citizens/{citizenId} {
+      allow get: if isValidId(citizenId) && (
+        (isVerified() && existing().uid == request.auth.uid) ||
+        hasModule('applications') || hasModule('registry') || hasModule('statuses')
+      );
+      allow list: if (isVerified() && resource.data.uid == request.auth.uid) ||
+        hasModule('applications') || hasModule('registry') || hasModule('statuses');
+
+      allow create: if isValidId(citizenId)
+        && (hasModule('applications') || hasModule('registry'))
+        && isValidCitizenRecord(incoming(), citizenId)
+        && incoming().approvedAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(citizenId)
+        && (hasModule('applications') || hasModule('registry') || hasModule('statuses'))
+        && isValidCitizenRecord(incoming(), citizenId)
+        && incoming().citizenId == existing().citizenId
+        && incoming().uid == existing().uid
+        && incoming().approvedAt == existing().approvedAt
+        && incoming().updatedAt == request.time;
+
+      allow delete: if false;
+    }
+
+    // 8. Public Institutional Directory (No PII)
+    match /publicDirectory/{entryId} {
+      allow get: if isValidId(entryId) && (existing().isAuthorizedPublic == true || hasModule('authorities') || hasModule('registry'));
+      allow list: if resource.data.isAuthorizedPublic == true || hasModule('authorities') || hasModule('registry');
+
+      allow create: if isValidId(entryId)
+        && (hasModule('authorities') || hasModule('registry') || isMasterAdmin())
+        && isValidPublicDirectoryEntry(incoming(), entryId)
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(entryId)
+        && (hasModule('authorities') || hasModule('registry') || isMasterAdmin())
+        && isValidPublicDirectoryEntry(incoming(), entryId)
+        && incoming().entryId == existing().entryId
+        && incoming().updatedAt == request.time;
+
+      allow delete: if isValidId(entryId) && (hasModule('authorities') || hasModule('registry'));
+    }
+
+    // 9. Institutional Authorities (Distinct from Administrative Staff)
+    match /authorities/{authorityId} {
+      allow get: if isValidId(authorityId) && (existing().isPublic == true || isAnyAdmin());
+      allow list: if resource.data.isPublic == true || isAnyAdmin();
+
+      allow create: if isValidId(authorityId)
+        && (hasModule('authorities') || isMasterAdmin())
+        && isValidAuthorityRecord(incoming(), authorityId)
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(authorityId)
+        && (hasModule('authorities') || isMasterAdmin())
+        && isValidAuthorityRecord(incoming(), authorityId)
+        && incoming().authorityId == existing().authorityId
+        && incoming().updatedAt == request.time;
+
+      allow delete: if isValidId(authorityId) && hasModule('authorities');
+    }
+
+    // 10. Institutional Status Catalog
+    match /institutionalStatuses/{statusId} {
+      allow get: if isValidId(statusId) && (isVerified() || isAnyAdmin());
+      allow list: if (isVerified() && resource.data.isActive == true) || hasModule('statuses') || hasModule('applications') || hasModule('registry') || hasModule('documents');
+
+      allow create: if isValidId(statusId)
+        && (hasModule('statuses') || isMasterAdmin())
+        && isValidInstitutionalStatus(incoming(), statusId)
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(statusId)
+        && (hasModule('statuses') || isMasterAdmin())
+        && isValidInstitutionalStatus(incoming(), statusId)
+        && incoming().statusId == existing().statusId
+        && incoming().updatedAt == request.time;
+
+      allow delete: if isValidId(statusId)
+        && (hasModule('statuses') || isMasterAdmin())
+        && existing().isActive == false;
+    }
+
+    // 10b. Institutional Status Assignments (Traceable Per-Account History & Active State)
+    match /institutionalStatusAssignments/{assignmentId} {
+      allow get: if isValidId(assignmentId) && (
+        (isVerified() && existing().uid == request.auth.uid) ||
+        hasModule('statuses') || hasModule('applications') || hasModule('registry') || hasModule('documents') || hasModule('documentary_office')
+      );
+      allow list: if (isVerified() && resource.data.uid == request.auth.uid) ||
+        hasModule('statuses') || hasModule('applications') || hasModule('registry') || hasModule('documents') || hasModule('documentary_office');
+
+      allow create: if isValidId(assignmentId)
+        && (hasModule('statuses') || hasModule('applications') || hasModule('documents') || hasModule('documentary_office'))
+        && isValidInstitutionalStatusAssignment(incoming(), assignmentId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(assignmentId)
+        && (hasModule('statuses') || hasModule('applications') || hasModule('documents') || hasModule('documentary_office'))
+        && isValidInstitutionalStatusAssignment(incoming(), assignmentId)
+        && incoming().assignmentId == existing().assignmentId
+        && incoming().uid == existing().uid
+        && incoming().statusId == existing().statusId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+
+      allow delete: if false;
+    }
+
+    // 11. Applications and Requests (Self-service + Assisted Third-Party)
+    match /applications/{applicationId} {
+      allow get: if isValidId(applicationId) && (
+        (isVerified() && existing().applicantUid == request.auth.uid) ||
+        (isAnyAdmin() && 'submittedByAdminUid' in existing() && existing().submittedByAdminUid == request.auth.uid) ||
+        hasModule('applications') || hasModule('calls') || hasModule('registry')
+      );
+      allow list: if (isVerified() && resource.data.applicantUid == request.auth.uid) ||
+        (isVerified() && resource.data.submittedByAdminUid == request.auth.uid) ||
+        hasModule('applications') || hasModule('calls');
+
+      allow create: if isValidId(applicationId)
+        && isVerified()
+        && isValidApplication(incoming(), applicationId)
+        && incoming().status in ['draft', 'submitted']
+        && incoming().adminObservations == ''
+        && incoming().reviewerUid == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (
+            incoming().applicantUid == request.auth.uid &&
+            (!('isAssistedThirdParty' in incoming()) || incoming().isAssistedThirdParty == false)
+          ) ||
+          (
+            isAnyAdmin() &&
+            'isAssistedThirdParty' in incoming() &&
+            incoming().isAssistedThirdParty == true &&
+            'submittedByAdminUid' in incoming() &&
+            incoming().submittedByAdminUid == request.auth.uid &&
+            incoming().applicantUid != request.auth.uid
+          )
+        );
+
+      allow update: if isValidId(applicationId)
+        && isValidApplication(incoming(), applicationId)
+        && incoming().applicationId == existing().applicationId
+        && incoming().applicantUid == existing().applicantUid
+        && incoming().type == existing().type
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (hasModule('applications') || hasModule('calls')) ||
+          (
+            isVerified()
+            && existing().applicantUid == request.auth.uid
+            && (!('isAssistedThirdParty' in existing()) || existing().isAssistedThirdParty == false)
+            && !(existing().status in ['approved', 'rejected', 'cancelled'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['subject', 'statement', 'requestedLegalName', 'attachmentUrls', 'formResponses', 'status', 'statusHistory', 'updatedAt'])
+            && incoming().adminObservations == existing().adminObservations
+            && incoming().reviewerUid == existing().reviewerUid
+            && (
+              (existing().status in ['draft', 'info_requested'] && incoming().status in ['draft', 'submitted']) ||
+              (existing().status in ['draft', 'submitted', 'under_review', 'info_requested'] && incoming().status == 'cancelled')
+            )
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // 12. Documents Collection (Tier-enforced + Admin Third-Party Custody)
+    match /documents/{documentId} {
+      allow get: if isValidId(documentId) && (
+        existing().accessTier == 'public' ||
+        (isVerified() && existing().ownerUid == request.auth.uid) ||
+        (isAnyAdmin() && 'managedByAdminUid' in existing() && existing().managedByAdminUid == request.auth.uid) ||
+        canAccessMemberDocTier(existing().accessTier) ||
+        hasModule('documents') || hasModule('documentary_office') || hasModule('registry')
+      );
+      allow list: if resource.data.accessTier == 'public' ||
+        (isVerified() && resource.data.ownerUid == request.auth.uid) ||
+        (isVerified() && resource.data.managedByAdminUid == request.auth.uid) ||
+        canAccessMemberDocTier(resource.data.accessTier) ||
+        hasModule('documents') || hasModule('documentary_office') || hasModule('registry');
+
+      allow create: if isValidId(documentId)
+        && (hasModule('documents') || hasModule('documentary_office'))
+        && isValidDocumentRecord(incoming(), documentId)
+        && incoming().accessTier != 'public'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(documentId)
+        && (hasModule('documents') || hasModule('documentary_office'))
+        && isValidDocumentRecord(incoming(), documentId)
+        && incoming().accessTier != 'public'
+        && incoming().documentId == existing().documentId
+        && incoming().folio == existing().folio
+        && incoming().verificationCode == existing().verificationCode
+        && incoming().sha256Checksum == existing().sha256Checksum
+        && incoming().issuedByUid == existing().issuedByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+
+      allow delete: if false;
+    }
+
+    // 13. Public Document Verifications (Zero PII, single get by exact folio)
+    match /documentVerifications/{folio} {
+      allow get: if isValidId(folio);
+      allow list: if isAnyAdmin();
+
+      allow create: if isValidId(folio)
+        && hasAnyModule3('documents', 'documentary_office', 'laws')
+        && isValidDocumentVerification(incoming(), folio)
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(folio)
+        && hasAnyModule3('documents', 'documentary_office', 'laws')
+        && existing().status != 'superseded'
+        && isValidDocumentVerification(incoming(), folio)
+        && incoming().folio == existing().folio
+        && incoming().documentId == existing().documentId
+        && incoming().updatedAt == request.time;
+
+      allow delete: if false;
+    }
+
+    // 13B. Public Document Verification Code Index (Zero PII, single get by exact code, no listing)
+    match /documentVerificationCodes/{verificationCode} {
+      allow get: if isValidId(verificationCode);
+      allow list: if false;
+
+      allow create: if isValidId(verificationCode)
+        && hasAnyModule3('documents', 'documentary_office', 'laws')
+        && isValidDocumentVerificationCode(incoming(), verificationCode)
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(verificationCode)
+        && hasAnyModule3('documents', 'documentary_office', 'laws')
+        && existing().status != 'superseded'
+        && isValidDocumentVerificationCode(incoming(), verificationCode)
+        && incoming().folio == existing().folio
+        && incoming().documentId == existing().documentId
+        && incoming().updatedAt == request.time;
+
+      allow delete: if false;
+    }
+
+    // 14. Documentary Office Ledger
+    match /documentaryOffice/{recordId} {
+      allow get, list: if isAnyAdmin();
+
+      allow create: if isValidId(recordId)
+        && hasAnyModule3('documentary_office', 'documents', 'laws')
+        && isValidDocumentaryOfficeRecord(incoming(), recordId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(recordId)
+        && hasAnyModule3('documentary_office', 'documents', 'laws')
+        && isValidDocumentaryOfficeRecord(incoming(), recordId)
+        && incoming().recordId == existing().recordId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+
+      allow delete: if false;
+    }
+
+    // 15. Laws and Decrees (Standalone Module + Backward Read Compat for Documents)
+    match /lawsAndDecrees/{actId} {
+      allow get: if isValidId(actId) && (
+        existing().status in ['published', 'repealed'] ||
+        hasAnyModule2('laws', 'documents')
+      );
+      allow list: if resource.data.status in ['published', 'repealed'] ||
+        hasAnyModule2('laws', 'documents');
+
+      allow create: if isValidId(actId)
+        && hasAnyModule2('laws', 'documents')
+        && isValidLawOrDecree(incoming(), actId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(actId)
+        && hasAnyModule2('laws', 'documents')
+        && isValidLawOrDecree(incoming(), actId)
+        && incoming().actId == existing().actId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+
+      allow delete: if isValidId(actId) && hasModule('laws');
+    }
+
+    // 16. Institutional Newspaper (strictly independent)
+    match /newsArticles/{articleId} {
+      allow get: if isValidId(articleId) && (
+        existing().status == 'published' ||
+        existing().status == 'archived' ||
+        hasModule('newspaper')
+      );
+      allow list: if resource.data.status == 'published' ||
+        resource.data.status == 'archived' ||
+        hasModule('newspaper');
+
+      allow create: if isValidId(articleId)
+        && hasGranular('editNewspaperArticles', 'newspaper')
+        && isValidNewsArticle(incoming(), articleId)
+        && (!(incoming().status in ['published', 'scheduled', 'withdrawn']) || hasGranular('publishScheduleNewspaper', 'newspaper'))
+        && (!(incoming().status == 'approved') || hasGranular('reviewApproveNewspaper', 'newspaper'))
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(articleId)
+        && hasModule('newspaper')
+        && (hasGranular('editNewspaperArticles', 'newspaper') || hasGranular('reviewApproveNewspaper', 'newspaper') || hasGranular('publishScheduleNewspaper', 'newspaper'))
+        && isValidNewsArticle(incoming(), articleId)
+        && (!(incoming().status in ['published', 'scheduled', 'withdrawn']) || hasGranular('publishScheduleNewspaper', 'newspaper'))
+        && (!(incoming().status == 'approved') || hasGranular('reviewApproveNewspaper', 'newspaper'))
+        && incoming().articleId == existing().articleId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+
+      allow delete: if isValidId(articleId) && hasGranular('publishScheduleNewspaper', 'newspaper');
+    }
+
+    match /newspaperSections/{sectionId} {
+      allow get: if isValidId(sectionId) && (existing().status == 'active' || hasModule('newspaper'));
+      allow list: if resource.data.status == 'active' || hasModule('newspaper');
+      allow create: if isValidId(sectionId)
+        && hasGranular('manageNewspaperCatalog', 'newspaper')
+        && isValidNewspaperSection(incoming(), sectionId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(sectionId)
+        && hasGranular('manageNewspaperCatalog', 'newspaper')
+        && isValidNewspaperSection(incoming(), sectionId)
+        && incoming().sectionId == existing().sectionId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(sectionId) && hasGranular('manageNewspaperCatalog', 'newspaper');
+    }
+
+    match /newspaperCategories/{categoryId} {
+      allow get: if isValidId(categoryId) && (existing().status == 'active' || hasModule('newspaper'));
+      allow list: if resource.data.status == 'active' || hasModule('newspaper');
+      allow create: if isValidId(categoryId)
+        && hasGranular('manageNewspaperCatalog', 'newspaper')
+        && isValidNewspaperCategory(incoming(), categoryId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(categoryId)
+        && hasGranular('manageNewspaperCatalog', 'newspaper')
+        && isValidNewspaperCategory(incoming(), categoryId)
+        && incoming().categoryId == existing().categoryId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(categoryId) && hasGranular('manageNewspaperCatalog', 'newspaper');
+    }
+
+    match /newspaperConfig/{configId} {
+      allow get: if configId == 'frontpage' || hasModule('newspaper');
+      allow list: if hasModule('newspaper');
+      allow create, update: if isValidId(configId)
+        && hasGranular('manageNewspaperFrontpage', 'newspaper')
+        && isValidNewspaperFrontpage(incoming(), configId)
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // 17. Official Communications (strictly independent, issuer-verified, audience & privacy hardened)
+    match /communications/{commId} {
+      allow get: if isValidId(commId) && (
+        (existing().status == 'published' && existing().audience == 'public') ||
+        (existing().status == 'published' && existing().audience in ['citizens', 'approved_citizens'] && isApprovedCitizen()) ||
+        (isVerified() && 'publishedForAllRegistered' in existing() && existing().publishedForAllRegistered == true) ||
+        (isVerified() && 'publishedTargetCategories' in existing() && userDocExists() && userDocData().accountCategory in existing().publishedTargetCategories) ||
+        (isVerified() && 'publishedTargetStatuses' in existing() && userHasAnyStatusIn(existing().publishedTargetStatuses)) ||
+        (isVerified() && 'publishedTargetUids' in existing() && request.auth.uid in existing().publishedTargetUids) ||
+        hasModule('communications') ||
+        hasModule('documentary_office')
+      );
+      allow list: if (resource.data.status == 'published' && resource.data.audience == 'public') ||
+        (resource.data.status == 'published' && resource.data.audience in ['citizens', 'approved_citizens'] && isApprovedCitizen()) ||
+        (isVerified() && 'publishedForAllRegistered' in resource.data && resource.data.publishedForAllRegistered == true) ||
+        (isVerified() && 'publishedTargetCategories' in resource.data && userDocExists() && userDocData().accountCategory in resource.data.publishedTargetCategories) ||
+        (isVerified() && 'publishedTargetStatuses' in resource.data && userHasAnyStatusIn(resource.data.publishedTargetStatuses)) ||
+        (isVerified() && 'publishedTargetUids' in resource.data && request.auth.uid in resource.data.publishedTargetUids) ||
+        hasModule('communications') ||
+        hasModule('documentary_office');
+
+      allow create: if isValidId(commId)
+        && hasGranular('editCommunications', 'communications')
+        && isValidCommunication(incoming(), commId)
+        && (!(incoming().status in ['published', 'scheduled', 'withdrawn']) || hasGranular('publishScheduleCommunications', 'communications'))
+        && (!(incoming().status == 'approved') || hasGranular('reviewApproveCommunications', 'communications'))
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(commId)
+        && hasModule('communications')
+        && (hasGranular('editCommunications', 'communications') || hasGranular('reviewApproveCommunications', 'communications') || hasGranular('publishScheduleCommunications', 'communications'))
+        && isValidCommunication(incoming(), commId)
+        && (!(incoming().status in ['published', 'scheduled', 'withdrawn']) || hasGranular('publishScheduleCommunications', 'communications'))
+        && (!(incoming().status == 'approved') || hasGranular('reviewApproveCommunications', 'communications'))
+        && incoming().commId == existing().commId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+
+      allow delete: if isValidId(commId) && hasGranular('publishScheduleCommunications', 'communications');
+    }
+
+    match /communicationCategories/{categoryId} {
+      allow read: if isVerified() || hasModule('communications');
+      allow create: if isValidId(categoryId)
+        && hasGranular('manageCommunicationCatalog', 'communications')
+        && isValidCommunicationCatalogDoc(incoming(), 'categoryId', categoryId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(categoryId)
+        && hasGranular('manageCommunicationCatalog', 'communications')
+        && isValidCommunicationCatalogDoc(incoming(), 'categoryId', categoryId)
+        && incoming().categoryId == existing().categoryId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(categoryId) && hasGranular('manageCommunicationCatalog', 'communications');
+    }
+
+    match /communicationTypes/{typeId} {
+      allow read: if isVerified() || hasModule('communications');
+      allow create: if isValidId(typeId)
+        && hasGranular('manageCommunicationCatalog', 'communications')
+        && isValidCommunicationCatalogDoc(incoming(), 'typeId', typeId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(typeId)
+        && hasGranular('manageCommunicationCatalog', 'communications')
+        && isValidCommunicationCatalogDoc(incoming(), 'typeId', typeId)
+        && incoming().typeId == existing().typeId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(typeId) && hasGranular('manageCommunicationCatalog', 'communications');
+    }
+
+    match /communicationAcks/{ackId} {
+      allow get: if isValidId(ackId) && (hasModule('communications') || (isVerified() && existing().uid == request.auth.uid));
+      allow list: if hasModule('communications') || (isVerified() && resource.data.uid == request.auth.uid);
+      allow create: if isValidId(ackId)
+        && isVerified()
+        && incoming().uid == request.auth.uid
+        && isValidCommunicationAck(incoming(), ackId)
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if hasModule('communications');
+    }
+
+    // 18. Institutional Calls (Independent Lifecycle, Deadlines, Audience & Results)
+    match /calls/{callId} {
+      allow get: if isValidId(callId) && (
+        (existing().status in ['published', 'open', 'closed'] && (!('visibilityScope' in existing()) || existing().visibilityScope == 'public')) ||
+        (isVerified() && existing().status in ['published', 'open', 'closed'] && 'visibilityScope' in existing() && existing().visibilityScope in ['member_only', 'restricted_accounts']) ||
+        hasModule('calls') || isAnyAdmin()
+      );
+      allow list: if (resource.data.status in ['published', 'open', 'closed'] && (!('visibilityScope' in resource.data) || resource.data.visibilityScope == 'public')) ||
+        (isVerified() && resource.data.status in ['published', 'open', 'closed'] && 'visibilityScope' in resource.data && resource.data.visibilityScope in ['member_only', 'restricted_accounts']) ||
+        hasModule('calls') || isAnyAdmin();
+
+      allow create: if isValidId(callId)
+        && hasGranular('manageCalls', 'calls')
+        && isValidCall(incoming(), callId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(callId)
+        && (hasGranular('manageCalls', 'calls') || hasGranular('evaluateCalls', 'calls') || hasGranular('publishCallResults', 'calls'))
+        && isValidCall(incoming(), callId)
+        && incoming().callId == existing().callId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+
+      allow delete: if isValidId(callId) && hasGranular('manageCalls', 'calls');
+    }
+
+    // 19. Immutable Audit Logs
+    match /auditLogs/{logId} {
+      allow get, list: if isAnyAdmin();
+
+      allow create: if isValidId(logId)
+        && (
+          isAnyAdmin() ||
+          (
+            isVerified() &&
+            existsAfter(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+            getAfter(/databases/$(database)/documents/admins/$(request.auth.uid)).data.isActive == true
+          )
+        )
+        && isValidAuditLog(incoming(), logId)
+        && incoming().actorUid == request.auth.uid
+        && incoming().createdAt == request.time;
+
+      allow update, delete: if false;
+    }
+
+    // 20. Portal Configuration (Published public identity/design & draft separation)
+    match /portalConfig/{configId} {
+      allow get: if isValidId(configId) && (
+        configId == 'public' ||
+        (configId != 'design_draft' && isAnyAdmin()) ||
+        (configId == 'design_draft' && isMasterAdmin() && hasModule('settings'))
+      );
+      allow list: if (isMasterAdmin() && hasModule('settings')) ||
+        (isAnyAdmin() && resource.data.configId != 'design_draft');
+
+      allow create, update: if isValidId(configId)
+        && configId in ['public', 'design_draft']
+        && isMasterAdmin()
+        && hasModule('settings')
+        && isValidPortalConfig(incoming(), configId)
+        && incoming().updatedAt == request.time;
+
+      allow delete: if false;
+    }
+
+    // 21. Legacy Institutional Services (Read-only historical archive post-migration)
+    match /institutionalServices/{serviceId} {
+      allow get: if isValidId(serviceId) && isAnyAdmin();
+      allow list: if isAnyAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // 22. Centro de Firmas y Sellos — Issuing Actors (Authorities, Entities, Institutions)
+    match /issuingActors/{actorId} {
+      allow get: if isValidId(actorId) && (hasModule('documentary_office') || hasModule('documents') || hasModule('communications') || hasModule('laws') || isAnyAdmin());
+      allow list: if hasModule('documentary_office') || hasModule('documents') || hasModule('communications') || hasModule('laws') || isAnyAdmin();
+
+      allow create: if isValidId(actorId)
+        && hasCentroGranular('createIssuingActors')
+        && isValidIssuingActor(incoming(), actorId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(actorId)
+        && isValidIssuingActor(incoming(), actorId)
+        && incoming().actorId == existing().actorId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          hasCentroGranular('editIssuingActors') ||
+          (
+            hasCentroGranular('suspendReactivateIssuingResources') &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'statusReason', 'statusChangedAtISO',
+              'statusChangedByUid', 'statusChangedByName',
+              'modificationHistory', 'updatedByUid', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isValidId(actorId) && hasCentroGranular('deleteIssuingResources');
+    }
+
+    // 23. Centro de Firmas y Sellos — Graphic Signatures (PNG transparente, NO criptográficas)
+    match /institutionalSignatures/{signatureId} {
+      allow get: if isValidId(signatureId) && (hasModule('documentary_office') || hasModule('documents') || hasModule('laws') || isAnyAdmin());
+      allow list: if hasModule('documentary_office') || hasModule('documents') || hasModule('laws') || isAnyAdmin();
+
+      allow create: if isValidId(signatureId)
+        && hasCentroGranular('registerGraphicSignatures')
+        && isValidGraphicSignature(incoming(), signatureId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(signatureId)
+        && isValidGraphicSignature(incoming(), signatureId)
+        && incoming().signatureId == existing().signatureId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          hasCentroGranular('editGraphicSignatures') ||
+          (
+            hasCentroGranular('suspendReactivateIssuingResources') &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'validFrom', 'validUntil', 'usageConditions',
+              'allowedDocumentCategories', 'statusReason', 'statusChangedAtISO',
+              'suspendedAtISO', 'revokedAtISO', 'statusChangedByUid',
+              'statusChangedByName', 'modificationHistory', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isValidId(signatureId) && hasCentroGranular('deleteIssuingResources');
+    }
+
+    // 24. Centro de Firmas y Sellos — Institutional Seals
+    match /institutionalSeals/{sealId} {
+      allow get: if isValidId(sealId) && (hasModule('documentary_office') || hasModule('documents') || hasModule('laws') || isAnyAdmin());
+      allow list: if hasModule('documentary_office') || hasModule('documents') || hasModule('laws') || isAnyAdmin();
+
+      allow create: if isValidId(sealId)
+        && hasCentroGranular('registerInstitutionalSeals')
+        && isValidInstitutionalSeal(incoming(), sealId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(sealId)
+        && isValidInstitutionalSeal(incoming(), sealId)
+        && incoming().sealId == existing().sealId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          hasCentroGranular('editInstitutionalSeals') ||
+          (
+            hasCentroGranular('suspendReactivateIssuingResources') &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'purpose', 'description', 'validFrom', 'validUntil',
+              'usageConditions', 'allowedDocumentCategories',
+              'statusReason', 'statusChangedAtISO', 'suspendedAtISO',
+              'revokedAtISO', 'statusChangedByUid', 'statusChangedByName',
+              'modificationHistory', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isValidId(sealId) && hasCentroGranular('deleteIssuingResources');
+    }
+
+    // 24A. Centro de Firmas y Sellos — Immutable Graphic Resource Version Archive
+    match /issuingResourceVersions/{versionId} {
+      allow get, list: if hasModule('documentary_office') || isAnyAdmin();
+
+      allow create: if isValidId(versionId)
+        && (hasCentroGranular('registerGraphicSignatures') || hasCentroGranular('editGraphicSignatures') || hasCentroGranular('registerInstitutionalSeals') || hasCentroGranular('editInstitutionalSeals'))
+        && isValidIssuingResourceVersion(incoming(), versionId)
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time;
+
+      allow update: if false;
+      allow delete: if isValidId(versionId) && hasCentroGranular('deleteIssuingResources');
+    }
+
+    // 24B. Centro de Firmas y Sellos — Immutable Audit & Operations History
+    match /issuingCenterHistory/{entryId} {
+      allow get, list: if hasCentroGranular('viewIssuingHistory');
+
+      allow create: if isValidId(entryId)
+        && hasModule('documentary_office')
+        && isValidIssuingCenterHistory(incoming(), entryId)
+        && incoming().adminAccountUid == request.auth.uid
+        && incoming().createdAt == request.time;
+
+      allow update, delete: if false;
+    }
+
+    // 25. Documentación — Catálogo de Servicios Documentales
+    match /documentServices/{serviceId} {
+      allow get: if isValidId(serviceId) && (
+        (existing().status == 'published' && existing().visibilityScope == 'public') ||
+        (isVerified() && existing().status == 'published' && existing().visibilityScope == 'member_only') ||
+        hasModule('documents') || hasModule('applications') || isAnyAdmin()
+      );
+      allow list: if (resource.data.status == 'published' && resource.data.visibilityScope == 'public') ||
+        (isVerified() && resource.data.status == 'published' && resource.data.visibilityScope == 'member_only') ||
+        hasModule('documents') || hasModule('applications') || isAnyAdmin();
+
+      allow create: if isValidId(serviceId)
+        && hasGranular('manageDocumentServices', 'documents')
+        && isValidDocumentService(incoming(), serviceId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(serviceId)
+        && hasGranular('manageDocumentServices', 'documents')
+        && isValidDocumentService(incoming(), serviceId)
+        && incoming().serviceId == existing().serviceId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+
+      allow delete: if isValidId(serviceId)
+        && (hasGranular('manageDocumentServices', 'documents') || isMasterAdmin())
+        && existing().status != 'published';
+    }
+
+    // 26. Documentación — Contadores Atómicos de Folios Consecutivos
+    match /documentCounters/{counterId} {
+      allow get, list: if hasModule('documents') || hasModule('documentary_office');
+
+      allow create, update: if isValidId(counterId)
+        && (hasModule('documents') || hasModule('documentary_office'))
+        && isValidDocumentCounter(incoming(), counterId);
+
+      allow delete: if false;
+    }
+
+    // 27. Documentación — Documentos Institucionales Descargables (Borrador, Emisión Inmutable, Sustitución)
+    match /downloadableDocuments/{docId} {
+      allow get: if isValidId(docId) && (
+        (existing().status == 'active' && existing().isPublic == true) ||
+        hasModule('documents') || hasModule('documentary_office') || hasModule('registry') || isAnyAdmin()
+      );
+      allow list: if (resource.data.status == 'active' && resource.data.isPublic == true) ||
+        hasModule('documents') || hasModule('documentary_office') || hasModule('registry') || isAnyAdmin();
+
+      allow create: if isValidId(docId)
+        && (hasGranular('manageDocumentServices', 'documents') || hasGranular('issueManualDocuments', 'documents') || isMasterAdmin())
+        && isValidDownloadableDocument(incoming(), docId)
+        && incoming().status in ['draft', 'active']
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(docId)
+        && (hasGranular('manageDocumentServices', 'documents') || hasGranular('issueManualDocuments', 'documents') || isMasterAdmin())
+        && isValidDownloadableDocument(incoming(), docId)
+        && incoming().docId == existing().docId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            existing().status == 'draft' &&
+            incoming().status in ['draft', 'active']
+          ) ||
+          (
+            existing().status == 'active' &&
+            incoming().status == 'superseded' &&
+            incoming().isPublic == false &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'isPublic', 'replacedByDocumentId', 'replacedByFolio',
+              'supersededAtISO', 'supersededByUid', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isValidId(docId)
+        && (hasGranular('manageDocumentServices', 'documents') || hasGranular('issueManualDocuments', 'documents') || isMasterAdmin())
+        && existing().status == 'draft';
+    }
+
+    // 28. Documentación — Almacenamiento Inmutable de Bytes PDF Exactos (Respaldo sin Alteración)
+    match /downloadableDocumentFiles/{blobId} {
+      allow get: if isValidId(blobId) && (
+        existing().isPublic == true ||
+        hasModule('documents') || hasModule('documentary_office') || isAnyAdmin()
+      );
+      allow list: if hasModule('documents') || hasModule('documentary_office') || isAnyAdmin();
+
+      allow create: if isValidId(blobId)
+        && (hasGranular('manageDocumentServices', 'documents') || hasGranular('issueManualDocuments', 'documents') || isMasterAdmin())
+        && isValidDownloadableDocumentFile(incoming(), blobId)
+        && incoming().createdAt == request.time;
+
+      allow update: if isValidId(blobId)
+        && (hasGranular('manageDocumentServices', 'documents') || hasGranular('issueManualDocuments', 'documents') || isMasterAdmin())
+        && existing().isPublic == false
+        && incoming().isPublic == true
+        && incoming().diff(existing()).affectedKeys().hasOnly(['isPublic']);
+
+      allow delete: if isValidId(blobId)
+        && (hasGranular('manageDocumentServices', 'documents') || hasGranular('issueManualDocuments', 'documents') || isMasterAdmin())
+        && existing().isPublic == false;
+    }
+
+    // 29. Configuración y Ajustes — Páginas y Subpáginas Publicadas del Portal Público
+    match /portalPages/{locationKey} {
+      allow get: if isValidId(locationKey) && (
+        existing().status == 'published' ||
+        (isMasterAdmin() && hasModule('settings'))
+      );
+      allow list: if resource.data.status == 'published' ||
+        (isMasterAdmin() && hasModule('settings'));
+
+      allow create: if isValidId(locationKey)
+        && isMasterAdmin()
+        && hasModule('settings')
+        && isValidPortalPageConfig(incoming(), locationKey)
+        && incoming().status == 'published'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(locationKey)
+        && isMasterAdmin()
+        && hasModule('settings')
+        && isValidPortalPageConfig(incoming(), locationKey)
+        && incoming().locationKey == existing().locationKey
+        && incoming().status == 'published'
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+
+      allow delete: if isValidId(locationKey)
+        && isMasterAdmin()
+        && hasModule('settings');
+    }
+
+    // 30. Configuración y Ajustes — Borradores de Páginas (Nunca legibles públicamente)
+    match /portalPageDrafts/{locationKey} {
+      allow get: if isValidId(locationKey) && isMasterAdmin() && hasModule('settings');
+      allow list: if isMasterAdmin() && hasModule('settings');
+
+      allow create: if isValidId(locationKey)
+        && isMasterAdmin()
+        && hasModule('settings')
+        && isValidPortalPageConfig(incoming(), locationKey)
+        && incoming().status == 'draft'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(locationKey)
+        && isMasterAdmin()
+        && hasModule('settings')
+        && isValidPortalPageConfig(incoming(), locationKey)
+        && incoming().locationKey == existing().locationKey
+        && incoming().status == 'draft'
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+
+      allow delete: if isValidId(locationKey)
+        && isMasterAdmin()
+        && hasModule('settings');
+    }
+
+    // 31. Documentos Institucionales — Categorías Documentales Reutilizables
+    match /institutionalDocCategories/{categoryId} {
+      allow get: if isValidId(categoryId) && (existing().isActive == true || isAnyAdmin());
+      allow list: if resource.data.isActive == true || isAnyAdmin();
+
+      allow create: if isValidId(categoryId)
+        && hasModule('laws')
+        && isValidInstitutionalDocCategory(incoming(), categoryId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(categoryId)
+        && hasModule('laws')
+        && isValidInstitutionalDocCategory(incoming(), categoryId)
+        && incoming().categoryId == existing().categoryId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+
+      allow delete: if false;
+    }
+
+    // 32. Documentos Institucionales — Fichas Independientes (Tipos de Documentos)
+    match /institutionalDocTypes/{typeId} {
+      allow get: if isValidId(typeId) && (existing().status == 'active' || isAnyAdmin());
+      allow list: if resource.data.status == 'active' || isAnyAdmin();
+
+      allow create: if isValidId(typeId)
+        && hasModule('laws')
+        && isValidInstitutionalDocType(incoming(), typeId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(typeId)
+        && hasModule('laws')
+        && isValidInstitutionalDocType(incoming(), typeId)
+        && incoming().typeId == existing().typeId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+
+      allow delete: if false;
+    }
+
+    // 33. Documentos Institucionales — Contadores Atómicos de Folios por Ficha
+    match /institutionalDocCounters/{counterId} {
+      allow get, list: if hasAnyModule2('laws', 'documentary_office');
+
+      allow create, update: if isValidId(counterId)
+        && hasModule('laws')
+        && isValidInstitutionalDocCounter(incoming(), counterId);
+
+      allow delete: if false;
+    }
+
+    // 34. Documentos Institucionales — Repositorio Documental con Control Estricto de Visibilidad
+    match /institutionalDocuments/{docId} {
+      allow get: if isValidId(docId) && (
+        (existing().status == 'published' && existing().visibility == 'public' && existing().isPublic == true) ||
+        (isVerified() && existing().status == 'published' && existing().visibility == 'restricted_auth' && existing().isPublic == false) ||
+        hasAnyModule3('laws', 'documentary_office', 'registry')
+      );
+      allow list: if (resource.data.status == 'published' && resource.data.visibility == 'public' && resource.data.isPublic == true) ||
+        (isVerified() && resource.data.status == 'published' && resource.data.visibility == 'restricted_auth' && resource.data.isPublic == false) ||
+        hasAnyModule3('laws', 'documentary_office', 'registry');
+
+      allow create: if isValidId(docId)
+        && hasModule('laws')
+        && isValidInstitutionalDocument(incoming(), docId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(docId)
+        && hasModule('laws')
+        && isValidInstitutionalDocument(incoming(), docId)
+        && incoming().docId == existing().docId
+        && incoming().folio == existing().folio
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+
+      allow delete: if isValidId(docId)
+        && hasModule('laws')
+        && existing().status == 'draft'
+        && existing().isPublic == false;
+    }
+
+    // 35. Documentos Institucionales — Respaldo Inmutable de PDF con Control de Privacidad
+    match /institutionalDocumentFiles/{blobId} {
+      allow get: if isValidId(blobId) && (
+        (existing().isPublished == true && existing().visibility == 'public' && existing().isPublic == true) ||
+        (isVerified() && existing().isPublished == true && existing().visibility == 'restricted_auth' && existing().isPublic == false) ||
+        hasAnyModule2('laws', 'documentary_office')
+      );
+      allow list: if hasAnyModule2('laws', 'documentary_office');
+
+      allow create: if isValidId(blobId)
+        && hasModule('laws')
+        && isValidInstitutionalDocumentFile(incoming(), blobId)
+        && incoming().createdAt == request.time;
+
+      allow update: if isValidId(blobId)
+        && hasModule('laws')
+        && incoming().blobId == existing().blobId
+        && incoming().docId == existing().docId
+        && incoming().base64Data == existing().base64Data
+        && incoming().sha256Checksum == existing().sha256Checksum
+        && incoming().diff(existing()).affectedKeys().hasOnly(['isPublic', 'isPublished', 'visibility'])
+        && incoming().visibility in ['public', 'restricted_auth', 'admin_only']
+        && incoming().isPublished is bool
+        && incoming().isPublic is bool
+        && incoming().isPublic == (incoming().isPublished == true && incoming().visibility == 'public');
+
+      allow delete: if isValidId(blobId)
+        && hasModule('laws')
+        && existing().isPublished == false
+        && existing().isPublic == false;
+    }
+  }
+}
