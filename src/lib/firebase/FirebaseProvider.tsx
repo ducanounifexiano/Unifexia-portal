@@ -126,11 +126,19 @@ function mapAuthErrorToSpanish(error: unknown): string {
       : '';
   switch (code) {
     case 'auth/popup-closed-by-user':
-      return 'El inicio de sesión fue cancelado por el usuario.';
+      return 'La ventana de inicio de sesión con Google se cerró antes de completar el acceso (puede ocurrir si cerraste la ventana, si usas un navegador interno de WhatsApp/Telegram o si una extensión/bloqueador o modo privado impidió la comunicación con la ventana emergente). Intenta en Chrome normal permitiendo ventanas emergentes o ingresa con Correo y contraseña.';
+    case 'auth/cancelled-popup-request':
+      return 'Se canceló la solicitud anterior de ventana emergente porque se abrió otra. Intente una sola vez nuevamente.';
     case 'auth/popup-blocked':
-      return 'El navegador bloqueó la ventana emergente de autenticación.';
+      return 'El navegador bloqueó la ventana emergente de Google. Permita las ventanas emergentes para este sitio e intente de nuevo.';
+    case 'auth/unauthorized-domain':
+      return 'Este dominio aún no está autorizado en Firebase Authentication. Agréguelo en Firebase Console > Authentication > Settings > Authorized domains.';
     case 'auth/operation-not-allowed':
       return 'El proveedor Correo/Contraseña no está activado aún en Firebase Console. Use el acceso con Google o habilítelo en Authentication > Sign-in method.';
+    case 'auth/invalid-email':
+      return 'El formato del correo electrónico no es válido.';
+    case 'auth/network-request-failed':
+      return 'Error de conexión al comunicarse con Firebase Authentication. Verifique su red o bloqueadores de contenido.';
     case 'auth/invalid-credential':
     case 'auth/wrong-password':
     case 'auth/user-not-found':
