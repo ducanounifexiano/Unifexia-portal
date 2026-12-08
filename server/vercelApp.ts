@@ -1,11 +1,22 @@
-import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
-import { createApiRouter } from '../server/routes/api.ts';
+import { createApiRouter } from './routes/api.ts';
 
 const app = express();
 
 app.set('trust proxy', 1);
-app.use(express.json({ limit: '1mb' }));
+
+const jsonParser = express.json({ limit: '1mb' });
+app.use((req, res, next) => {
+  if (req.method === 'GET' || req.method === 'HEAD') {
+    next();
+    return;
+  }
+  if (req.readableEnded) {
+    next();
+    return;
+  }
+  jsonParser(req, res, next);
+});
 
 // Restaura la ruta /api/* cuando Vercel reescribe /api/(.*) hacia /api/index
 app.use((req, _res, next) => {
@@ -27,4 +38,6 @@ app.use('/api', (_req: Request, res: Response) => {
   res.status(404).json({ error: 'Ruta de API no encontrada.' });
 });
 
-export default app;
+export default function handler(req: Request, res: Response) {
+  return app(req, res);
+}

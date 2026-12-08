@@ -105,16 +105,41 @@ export function loadFirebaseAppletConfig(): FirebaseAppletConfig {
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
     path.resolve(process.cwd(), 'firebase-applet-config.json'),
+    path.resolve(currentDir, 'firebase-applet-config.json'),
     path.resolve(currentDir, '../firebase-applet-config.json'),
     path.resolve(currentDir, '../../firebase-applet-config.json'),
   ];
   const configPath = candidates.find((p) => fs.existsSync(p));
-  if (!configPath) {
-    throw new Error('No se encontró firebase-applet-config.json en el entorno de ejecución.');
+  if (configPath) {
+    const raw = fs.readFileSync(configPath, 'utf-8');
+    cachedConfig = JSON.parse(raw) as FirebaseAppletConfig;
+    return cachedConfig;
   }
-  const raw = fs.readFileSync(configPath, 'utf-8');
-  cachedConfig = JSON.parse(raw) as FirebaseAppletConfig;
-  return cachedConfig;
+
+  const envProjectId =
+    process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || '';
+  if (envProjectId) {
+    cachedConfig = {
+      projectId: envProjectId,
+      appId: process.env.FIREBASE_APP_ID || process.env.VITE_FIREBASE_APP_ID || '',
+      apiKey: process.env.FIREBASE_API_KEY || process.env.VITE_FIREBASE_API_KEY || '',
+      authDomain:
+        process.env.FIREBASE_AUTH_DOMAIN ||
+        process.env.VITE_FIREBASE_AUTH_DOMAIN ||
+        `${envProjectId}.firebaseapp.com`,
+      firestoreDatabaseId:
+        process.env.FIREBASE_DATABASE_ID ||
+        process.env.VITE_FIREBASE_DATABASE_ID ||
+        '(default)',
+      storageBucket:
+        process.env.FIREBASE_STORAGE_BUCKET ||
+        process.env.VITE_FIREBASE_STORAGE_BUCKET ||
+        undefined,
+    };
+    return cachedConfig;
+  }
+
+  throw new Error('No se encontró firebase-applet-config.json en el entorno de ejecución.');
 }
 
 export function getFirebaseAdminAuth() {
