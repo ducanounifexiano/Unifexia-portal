@@ -1,4 +1,4 @@
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import { createApiRouter } from './routes/api.ts';
 
 const app = express();
@@ -38,6 +38,20 @@ app.use('/api', (_req: Request, res: Response) => {
   res.status(404).json({ error: 'Ruta de API no encontrada.' });
 });
 
+app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  console.error('Error en API Vercel:', err);
+  if (!res.headersSent) {
+    res.status(500).json({ error: 'Error interno en el servicio API.' });
+  }
+});
+
 export default function handler(req: Request, res: Response) {
-  return app(req, res);
+  try {
+    return app(req, res);
+  } catch (err) {
+    console.error('Error al invocar handler Vercel:', err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Error al procesar la solicitud en el servidor.' });
+    }
+  }
 }

@@ -1,14 +1,151 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { NextFunction, Request, Response } from 'express';
-import { getApp, getApps, initializeApp } from 'firebase-admin/app';
-import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
 import {
   getInitialOwnerEmail,
   readAdminSecurityState,
   writeAdminSecurityState,
 } from './adminSecurityState.ts';
+
+export interface DecodedIdToken {
+  uid: string;
+  sub: string;
+  aud: string;
+  iss: string;
+  exp: number;
+  iat: number;
+  auth_time?: number;
+  email?: string;
+  email_verified?: boolean;
+  firebase?: {
+    sign_in_provider?: string;
+    identities?: Record<string, unknown>;
+  };
+  [key: string]: unknown;
+}
+
+const GOOGLE_SECURETOKEN_CERTS_URL =
+  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+
+let cachedCerts: Record<string, string> = {};
+let cachedCertsExpiresAtMs = 0;
+let lastCertFetchMs = 0;
+
+async function getGoogleFirebasePublicCerts(forceRefresh = false): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (!forceRefresh && cachedCertsExpiresAtMs > now && Object.keys(cachedCerts).length > 0) {
+    return cachedCerts;
+  }
+  if (forceRefresh && now - lastCertFetchMs < 5000 && Object.keys(cachedCerts).length > 0) {
+    return cachedCerts;
+  }
+
+  lastCertFetchMs = now;
+  const res = await fetch(GOOGLE_SECURETOKEN_CERTS_URL, { method: 'GET' });
+  if (!res.ok) {
+    if (Object.keys(cachedCerts).length > 0) {
+      return cachedCerts;
+    }
+    throw new Error(`No se pudieron obtener los certificados públicos de Firebase (HTTP ${res.status}).`);
+  }
+
+  const cacheControl = res.headers.get('cache-control') || '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAgeSec = maxAgeMatch ? Math.max(60, Number(maxAgeMatch[1])) : 3600;
+
+  const json = (await res.json()) as Record<string, string>;
+  cachedCerts = json;
+  cachedCertsExpiresAtMs = now + maxAgeSec * 1000;
+  return cachedCerts;
+}
+
+function decodeBase64UrlJson<T>(segment: string): T {
+  const jsonText = Buffer.from(segment, 'base64url').toString('utf-8');
+  return JSON.parse(jsonText) as T;
+}
+
+export async function verifyFirebaseIdToken(token: string): Promise<DecodedIdToken> {
+  const parts = token.split('.');
+  if (parts.length !== 3) {
+    throw new Error('Formato JWT inválido.');
+  }
+  const [headerB64, payloadB64, signatureB64] = parts;
+  if (!headerB64 || !payloadB64 || !signatureB64) {
+    throw new Error('Segmentos JWT incompletos.');
+  }
+
+  const header = decodeBase64UrlJson<{ alg?: string; kid?: string }>(headerB64);
+  if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) {
+    throw new Error('Algoritmo o identificador de clave JWT no permitido.');
+  }
+
+  let certs = await getGoogleFirebasePublicCerts(false);
+  let certPem = certs[header.kid];
+  if (!certPem) {
+    certs = await getGoogleFirebasePublicCerts(true);
+    certPem = certs[header.kid];
+  }
+  if (!certPem) {
+    throw new Error('Certificado público de Firebase no encontrado para el token.');
+  }
+
+  const verifier = crypto.createVerify('RSA-SHA256');
+  verifier.update(`${headerB64}.${payloadB64}`);
+  verifier.end();
+  const signatureBuf = Buffer.from(signatureB64, 'base64url');
+  if (!verifier.verify(certPem, signatureBuf)) {
+    throw new Error('Firma digital del token de sesión inválida.');
+  }
+
+  const payload = decodeBase64UrlJson<Record<string, unknown>>(payloadB64);
+  const config = loadFirebaseAppletConfig();
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  const exp = typeof payload.exp === 'number' ? payload.exp : 0;
+  const iat = typeof payload.iat === 'number' ? payload.iat : 0;
+  const authTime = typeof payload.auth_time === 'number' ? payload.auth_time : iat;
+  const sub = typeof payload.sub === 'string' ? payload.sub.trim() : '';
+  const aud = typeof payload.aud === 'string' ? payload.aud : '';
+  const iss = typeof payload.iss === 'string' ? payload.iss : '';
+
+  if (!exp || exp <= nowSec) {
+    throw new Error('El token de sesión ha expirado.');
+  }
+  if (!iat || iat > nowSec + 300) {
+    throw new Error('Marca temporal iat del token inválida.');
+  }
+  if (authTime > nowSec + 300) {
+    throw new Error('Marca temporal auth_time del token inválida.');
+  }
+  if (aud !== config.projectId) {
+    throw new Error('Audiencia del token no corresponde al proyecto.');
+  }
+  if (iss !== `https://securetoken.google.com/${config.projectId}`) {
+    throw new Error('Emisor del token no corresponde a Firebase Auth.');
+  }
+  if (!sub || sub.length > 128) {
+    throw new Error('Identificador de usuario (sub) inválido.');
+  }
+
+  return {
+    ...payload,
+    uid: sub,
+    sub,
+    aud,
+    iss,
+    exp,
+    iat,
+    auth_time: authTime,
+    email: typeof payload.email === 'string' ? payload.email : undefined,
+    email_verified: payload.email_verified === true,
+    firebase:
+      payload.firebase && typeof payload.firebase === 'object'
+        ? (payload.firebase as DecodedIdToken['firebase'])
+        : undefined,
+  };
+}
 
 export const ADMIN_MODULE_KEYS = [
   'dashboard',
@@ -143,11 +280,9 @@ export function loadFirebaseAppletConfig(): FirebaseAppletConfig {
 }
 
 export function getFirebaseAdminAuth() {
-  const config = loadFirebaseAppletConfig();
-  const app = getApps().length
-    ? getApp()
-    : initializeApp({ projectId: config.projectId });
-  return getAuth(app);
+  return {
+    verifyIdToken: verifyFirebaseIdToken,
+  };
 }
 
 function createModuleMap(defaultValue: boolean): Record<ServerAdminModuleKey, boolean> {

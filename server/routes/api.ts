@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import net from 'node:net';
-import { Router, type Request, type Response } from 'express';
+import express, { type Request, type Response, type Router } from 'express';
 import {
   getInitialOwnerEmail,
   isBootstrapSecretConfigured,
@@ -172,7 +172,7 @@ function formatServerFolio(input: {
 }
 
 export function createApiRouter(): Router {
-  const router = Router();
+  const router = express.Router();
 
   router.get('/health', (_req, res: Response) => {
     res.json({
@@ -201,7 +201,7 @@ export function createApiRouter(): Router {
         ? 'Firebase Storage configurado con reglas institucionales.'
         : 'Bucket de Storage administrado por Firebase Applet Config.',
       notes: [
-        'La verificación de tokens de identidad se ejecuta en Express mediante firebase-admin.',
+        'La verificación criptográfica RS256 de tokens de identidad se ejecuta en Express con las claves públicas oficiales de Firebase Auth.',
         'La autorización administrativa por 4 categorías oficiales en 2 naturalezas institucionales y permisos granulares se valida en backend sobre /admins/{uid} y en firestore.rules.',
         'El Centro de Firmas y Sellos valida vigencia y estado activo antes de emitir documentos oficiales.',
       ],

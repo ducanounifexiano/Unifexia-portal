@@ -1,10 +1,10 @@
 // server/vercelApp.ts
-import express from "express";
+import express2 from "express";
 
 // server/routes/api.ts
-import crypto2 from "node:crypto";
+import crypto3 from "node:crypto";
 import net from "node:net";
-import { Router } from "express";
+import express from "express";
 
 // server/adminSecurityState.ts
 import crypto from "node:crypto";
@@ -229,11 +229,112 @@ function verifyAndConsumeRecoveryKey(input) {
 }
 
 // server/firebaseAuth.ts
+import crypto2 from "node:crypto";
 import fs2 from "node:fs";
 import path2 from "node:path";
 import { fileURLToPath } from "node:url";
-import { getApp, getApps, initializeApp } from "firebase-admin/app";
-import { getAuth } from "firebase-admin/auth";
+var GOOGLE_SECURETOKEN_CERTS_URL = "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com";
+var cachedCerts = {};
+var cachedCertsExpiresAtMs = 0;
+var lastCertFetchMs = 0;
+async function getGoogleFirebasePublicCerts(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && cachedCertsExpiresAtMs > now && Object.keys(cachedCerts).length > 0) {
+    return cachedCerts;
+  }
+  if (forceRefresh && now - lastCertFetchMs < 5e3 && Object.keys(cachedCerts).length > 0) {
+    return cachedCerts;
+  }
+  lastCertFetchMs = now;
+  const res = await fetch(GOOGLE_SECURETOKEN_CERTS_URL, { method: "GET" });
+  if (!res.ok) {
+    if (Object.keys(cachedCerts).length > 0) {
+      return cachedCerts;
+    }
+    throw new Error(`No se pudieron obtener los certificados p\xFAblicos de Firebase (HTTP ${res.status}).`);
+  }
+  const cacheControl = res.headers.get("cache-control") || "";
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAgeSec = maxAgeMatch ? Math.max(60, Number(maxAgeMatch[1])) : 3600;
+  const json = await res.json();
+  cachedCerts = json;
+  cachedCertsExpiresAtMs = now + maxAgeSec * 1e3;
+  return cachedCerts;
+}
+function decodeBase64UrlJson(segment) {
+  const jsonText = Buffer.from(segment, "base64url").toString("utf-8");
+  return JSON.parse(jsonText);
+}
+async function verifyFirebaseIdToken(token) {
+  const parts = token.split(".");
+  if (parts.length !== 3) {
+    throw new Error("Formato JWT inv\xE1lido.");
+  }
+  const [headerB64, payloadB64, signatureB64] = parts;
+  if (!headerB64 || !payloadB64 || !signatureB64) {
+    throw new Error("Segmentos JWT incompletos.");
+  }
+  const header = decodeBase64UrlJson(headerB64);
+  if (header.alg !== "RS256" || typeof header.kid !== "string" || !header.kid) {
+    throw new Error("Algoritmo o identificador de clave JWT no permitido.");
+  }
+  let certs = await getGoogleFirebasePublicCerts(false);
+  let certPem = certs[header.kid];
+  if (!certPem) {
+    certs = await getGoogleFirebasePublicCerts(true);
+    certPem = certs[header.kid];
+  }
+  if (!certPem) {
+    throw new Error("Certificado p\xFAblico de Firebase no encontrado para el token.");
+  }
+  const verifier = crypto2.createVerify("RSA-SHA256");
+  verifier.update(`${headerB64}.${payloadB64}`);
+  verifier.end();
+  const signatureBuf = Buffer.from(signatureB64, "base64url");
+  if (!verifier.verify(certPem, signatureBuf)) {
+    throw new Error("Firma digital del token de sesi\xF3n inv\xE1lida.");
+  }
+  const payload = decodeBase64UrlJson(payloadB64);
+  const config = loadFirebaseAppletConfig();
+  const nowSec = Math.floor(Date.now() / 1e3);
+  const exp = typeof payload.exp === "number" ? payload.exp : 0;
+  const iat = typeof payload.iat === "number" ? payload.iat : 0;
+  const authTime = typeof payload.auth_time === "number" ? payload.auth_time : iat;
+  const sub = typeof payload.sub === "string" ? payload.sub.trim() : "";
+  const aud = typeof payload.aud === "string" ? payload.aud : "";
+  const iss = typeof payload.iss === "string" ? payload.iss : "";
+  if (!exp || exp <= nowSec) {
+    throw new Error("El token de sesi\xF3n ha expirado.");
+  }
+  if (!iat || iat > nowSec + 300) {
+    throw new Error("Marca temporal iat del token inv\xE1lida.");
+  }
+  if (authTime > nowSec + 300) {
+    throw new Error("Marca temporal auth_time del token inv\xE1lida.");
+  }
+  if (aud !== config.projectId) {
+    throw new Error("Audiencia del token no corresponde al proyecto.");
+  }
+  if (iss !== `https://securetoken.google.com/${config.projectId}`) {
+    throw new Error("Emisor del token no corresponde a Firebase Auth.");
+  }
+  if (!sub || sub.length > 128) {
+    throw new Error("Identificador de usuario (sub) inv\xE1lido.");
+  }
+  return {
+    ...payload,
+    uid: sub,
+    sub,
+    aud,
+    iss,
+    exp,
+    iat,
+    auth_time: authTime,
+    email: typeof payload.email === "string" ? payload.email : void 0,
+    email_verified: payload.email_verified === true,
+    firebase: payload.firebase && typeof payload.firebase === "object" ? payload.firebase : void 0
+  };
+}
 var ADMIN_MODULE_KEYS = [
   "dashboard",
   "applications",
@@ -281,9 +382,9 @@ function loadFirebaseAppletConfig() {
   throw new Error("No se encontr\xF3 firebase-applet-config.json en el entorno de ejecuci\xF3n.");
 }
 function getFirebaseAdminAuth() {
-  const config = loadFirebaseAppletConfig();
-  const app2 = getApps().length ? getApp() : initializeApp({ projectId: config.projectId });
-  return getAuth(app2);
+  return {
+    verifyIdToken: verifyFirebaseIdToken
+  };
 }
 function createModuleMap(defaultValue) {
   return {
@@ -1089,10 +1190,10 @@ function buildIntegrityTuple(input) {
     issuingAuthority: input.issuingAuthority.slice(0, 160),
     issueDate: input.issueDate.slice(0, 40),
     issuedByUid: input.uid,
-    nonce: crypto2.randomBytes(4).toString("hex")
+    nonce: crypto3.randomBytes(4).toString("hex")
   });
-  const sha256Checksum = crypto2.createHash("sha256").update(canonicalPayload).digest("hex");
-  const verificationCode = `UNF-${crypto2.randomBytes(6).toString("hex").toUpperCase()}`;
+  const sha256Checksum = crypto3.createHash("sha256").update(canonicalPayload).digest("hex");
+  const verificationCode = `UNF-${crypto3.randomBytes(6).toString("hex").toUpperCase()}`;
   return { sha256Checksum, verificationCode };
 }
 function formatServerFolio(input) {
@@ -1106,7 +1207,7 @@ function formatServerFolio(input) {
   return raw.replace(/[^a-zA-Z0-9_-]/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "").slice(0, 64);
 }
 function createApiRouter() {
-  const router = Router();
+  const router = express.Router();
   router.get("/health", (_req, res) => {
     res.json({
       ok: true,
@@ -1130,7 +1231,7 @@ function createApiRouter() {
       emailPasswordProviderNote: "Acceso institucional mediante Firebase Auth (Google o Correo/Contrase\xF1a con verificaci\xF3n obligatoria).",
       storageRulesNote: config.storageBucket ? "Firebase Storage configurado con reglas institucionales." : "Bucket de Storage administrado por Firebase Applet Config.",
       notes: [
-        "La verificaci\xF3n de tokens de identidad se ejecuta en Express mediante firebase-admin.",
+        "La verificaci\xF3n criptogr\xE1fica RS256 de tokens de identidad se ejecuta en Express con las claves p\xFAblicas oficiales de Firebase Auth.",
         "La autorizaci\xF3n administrativa por 4 categor\xEDas oficiales en 2 naturalezas institucionales y permisos granulares se valida en backend sobre /admins/{uid} y en firestore.rules.",
         "El Centro de Firmas y Sellos valida vigencia y estado activo antes de emitir documentos oficiales."
       ]
@@ -5491,9 +5592,9 @@ function createApiRouter() {
 }
 
 // server/vercelApp.ts
-var app = express();
+var app = express2();
 app.set("trust proxy", 1);
-var jsonParser = express.json({ limit: "1mb" });
+var jsonParser = express2.json({ limit: "1mb" });
 app.use((req, res, next) => {
   if (req.method === "GET" || req.method === "HEAD") {
     next();
@@ -5521,8 +5622,21 @@ app.use("/api", createApiRouter());
 app.use("/api", (_req, res) => {
   res.status(404).json({ error: "Ruta de API no encontrada." });
 });
+app.use((err, _req, res, _next) => {
+  console.error("Error en API Vercel:", err);
+  if (!res.headersSent) {
+    res.status(500).json({ error: "Error interno en el servicio API." });
+  }
+});
 function handler(req, res) {
-  return app(req, res);
+  try {
+    return app(req, res);
+  } catch (err) {
+    console.error("Error al invocar handler Vercel:", err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: "Error al procesar la solicitud en el servidor." });
+    }
+  }
 }
 export {
   handler as default
