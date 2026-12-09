@@ -157,8 +157,13 @@ export function DocTypeHistoryView({
         setDetailPdfUrl('');
         return;
       }
-      if (selectedDoc.fileUrl && selectedDoc.fileUrl.startsWith('https://')) {
-        setDetailPdfUrl(selectedDoc.fileUrl);
+      if (selectedDoc.fileUrl && /^https?:\/\//i.test(selectedDoc.fileUrl)) {
+        const mediaIdMatch = /\/api\/media\/(pmedia_[a-zA-Z0-9_-]+)/i.exec(selectedDoc.fileUrl);
+        if (mediaIdMatch && typeof window !== 'undefined' && window.location?.origin) {
+          setDetailPdfUrl(`${window.location.origin}/api/media/${mediaIdMatch[1]}`);
+        } else {
+          setDetailPdfUrl(selectedDoc.fileUrl);
+        }
         return;
       }
       setLoadingPreview(true);

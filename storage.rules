@@ -20,48 +20,69 @@ service firebase.storage {
         );
     }
 
-    // Documentos institucionales públicos designados intencionalmente (Constitución, Leyes, Periódico, Plantillas)
+    // Documentos y recursos públicos del portal (Constitución, Leyes, Periódico, Páginas y Plantillas)
     match /public/institutional/{allFiles=**} {
       allow read: if true;
       allow write: if isVerified() && isSafeDocumentOrMedia();
     }
 
-    match /public/newspaper/{fileName} {
+    match /public/document-templates/{allFiles=**} {
       allow read: if true;
       allow write: if isVerified() && isSafeDocumentOrMedia();
     }
 
-    match /public/laws/{fileName} {
+    match /public/pages/{allFiles=**} {
+      allow read: if true;
+      allow write: if isVerified() && isSafeDocumentOrMedia();
+    }
+
+    match /public/newspaper/{allFiles=**} {
+      allow read: if true;
+      allow write: if isVerified() && isSafeDocumentOrMedia();
+    }
+
+    match /public/laws/{allFiles=**} {
       allow read: if true;
       allow write: if isVerified() && isSafeDocumentOrMedia();
     }
 
     // Centro de Firmas y Sellos: originales y PNG transparentes (lectura controlada a usuarios verificados; emisión embebe snapshot inmutable)
-    match /restricted/centro-firmas-sellos/{assetFolder}/{fileName} {
+    match /restricted/centro-firmas-sellos/{allFiles=**} {
       allow read: if isVerified();
       allow write: if isVerified() && isSafeDocumentOrMedia();
     }
 
-    // Archivos privados de solicitantes y usuarios (aislados por UID)
-    match /private/users/{userId}/{fileName} {
+    // Archivos privados de solicitantes y usuarios (aislados por UID, incluye subcarpetas /applications)
+    match /private/users/{userId}/{allFiles=**} {
       allow read: if isVerified() && request.auth.uid == userId;
       allow write: if isVerified() && request.auth.uid == userId && isSafeDocumentOrMedia();
     }
 
     // Documentos oficiales emitidos (lectura restringida al propietario o vía custodia administrativa)
-    match /private/issued/{ownerUid}/{fileName} {
+    match /private/issued/{ownerUid}/{allFiles=**} {
       allow read: if isVerified() && request.auth.uid == ownerUid;
       allow write: if isVerified() && isSafeDocumentOrMedia();
     }
 
+    // Documentos emitidos para terceros y adjuntos de emisión manual
+    match /documents/third-party/{allFiles=**} {
+      allow read: if isVerified();
+      allow write: if isVerified() && isSafeDocumentOrMedia();
+    }
+
+    match /protected/issuance-attachments/{allFiles=**} {
+      allow read: if isVerified();
+      allow write: if isVerified() && isSafeDocumentOrMedia();
+    }
+
     // Documentos Institucionales no publicados o restringidos (nunca accesibles sin autenticación verificada)
-    match /private/institutional/{docId}/{fileName} {
+    match /private/institutional/{allFiles=**} {
       allow read: if isVerified();
       allow write: if isVerified() && isSafeDocumentOrMedia();
     }
 
     // Adjuntos de comunicados reservados o exclusivos de Mi Espacio (nunca públicos sin autenticación verificada)
-    match /private/communications/{commId}/{fileName} {
+    match /private/communications/{allFiles=**} {
       allow read: if isVerified();
       allow write: if isVerified() && isSafeDocumentOrMedia();
     }

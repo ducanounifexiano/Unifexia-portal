@@ -9,6 +9,7 @@ import {
   createUserWithEmailAndPassword,
   EmailAuthProvider,
   onAuthStateChanged,
+  onIdTokenChanged,
   reauthenticateWithCredential,
   sendEmailVerification,
   signInWithEmailAndPassword,
@@ -214,6 +215,28 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         unsubAdminDoc = null;
       }
     };
+
+    const unsubscribeToken = onIdTokenChanged(auth, async (currentUser) => {
+      try {
+        if (currentUser && currentUser.emailVerified) {
+          const idToken = await currentUser.getIdToken();
+          if (idToken) {
+            await fetch('/api/auth/media-session', {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${idToken}` },
+              credentials: 'include',
+            });
+          }
+        } else {
+          await fetch('/api/auth/media-session/clear', {
+            method: 'POST',
+            credentials: 'include',
+          });
+        }
+      } catch {
+        // Ignora errores transitorios de red al sincronizar sesión multimedia
+      }
+    });
 
     const unsubscribeAuth = onAuthStateChanged(auth, async (currentUser) => {
       cleanupSubs();
@@ -511,6 +534,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
 
     return () => {
       mounted = false;
+      unsubscribeToken();
       unsubscribeAuth();
       cleanupSubs();
     };

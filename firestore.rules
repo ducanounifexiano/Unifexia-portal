@@ -1670,6 +1670,53 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidPortalMediaFile(data, mediaId) {
+      return data.keys().hasAll([
+          'mediaId', 'folderPath', 'fileName', 'contentType', 'fileSize',
+          'chunkCount', 'base64Data', 'isPublic', 'accessScope',
+          'uploadedByUid', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'mediaId', 'folderPath', 'fileName', 'contentType', 'fileSize',
+          'chunkCount', 'base64Data', 'isPublic', 'accessScope',
+          'uploadedByUid', 'createdAt'
+        ])
+        && isValidId(data.mediaId) && data.mediaId == mediaId
+        && data.folderPath is string && data.folderPath.size() >= 1 && data.folderPath.size() <= 240
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 160
+        && data.contentType in ['application/pdf', 'image/png', 'image/jpeg', 'image/webp']
+        && data.fileSize is int && data.fileSize >= 1 && data.fileSize <= 15728640
+        && data.chunkCount is int && data.chunkCount >= 0 && data.chunkCount <= 40
+        && data.base64Data is string && data.base64Data.size() <= 800000
+        && data.isPublic is bool
+        && data.accessScope in ['public', 'restricted_auth', 'owner_or_admin']
+        && ((data.isPublic == true && data.accessScope == 'public') || (data.isPublic == false && data.accessScope != 'public'))
+        && ((data.chunkCount == 0 && data.base64Data.size() >= 1) || (data.chunkCount >= 1 && data.base64Data.size() == 0))
+        && isValidId(data.uploadedByUid)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPortalMediaChunk(data, chunkId) {
+      return data.keys().hasAll([
+          'chunkId', 'mediaId', 'chunkIndex', 'base64Data',
+          'isPublic', 'accessScope', 'uploadedByUid', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'chunkId', 'mediaId', 'chunkIndex', 'base64Data',
+          'isPublic', 'accessScope', 'uploadedByUid', 'createdAt'
+        ])
+        && isValidId(data.chunkId) && data.chunkId == chunkId
+        && isValidId(data.mediaId)
+        && data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex < 40
+        && data.chunkId == data.mediaId + '_c' + string(data.chunkIndex)
+        && data.base64Data is string && data.base64Data.size() >= 1 && data.base64Data.size() <= 800000
+        && data.isPublic is bool
+        && data.accessScope in ['public', 'restricted_auth', 'owner_or_admin']
+        && ((data.isPublic == true && data.accessScope == 'public') || (data.isPublic == false && data.accessScope != 'public'))
+        && isValidId(data.uploadedByUid)
+        && data.createdAt is timestamp;
+    }
+
     // 4. Connectivity Check Document
     match /test/connection {
       allow get: if true;
@@ -2802,6 +2849,73 @@ service cloud.firestore {
         && hasModule('laws')
         && existing().isPublished == false
         && existing().isPublic == false;
+    }
+
+    // 36. Respaldo Universal de Archivos Multimedia y PDFs (Respaldo automático en Firestore)
+    match /portalMedia/{mediaId} {
+      allow get: if isValidId(mediaId) && (
+        existing().isPublic == true ||
+        (existing().accessScope == 'restricted_auth' && isVerified()) ||
+        (isVerified() && (existing().uploadedByUid == request.auth.uid || isAnyAdmin()))
+      );
+      allow list: if isAnyAdmin() || (isVerified() && resource.data.uploadedByUid == request.auth.uid);
+
+      allow create: if isValidId(mediaId)
+        && isVerified()
+        && isValidPortalMediaFile(incoming(), mediaId)
+        && incoming().uploadedByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && (incoming().accessScope == 'owner_or_admin' || isAnyAdmin());
+
+      allow update: if isValidId(mediaId)
+        && isAnyAdmin()
+        && isValidPortalMediaFile(incoming(), mediaId)
+        && incoming().mediaId == existing().mediaId
+        && incoming().folderPath == existing().folderPath
+        && incoming().fileName == existing().fileName
+        && incoming().contentType == existing().contentType
+        && incoming().fileSize == existing().fileSize
+        && incoming().chunkCount == existing().chunkCount
+        && incoming().base64Data == existing().base64Data
+        && incoming().uploadedByUid == existing().uploadedByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['isPublic', 'accessScope']);
+
+      allow delete: if isValidId(mediaId) && isMasterAdmin();
+    }
+
+    // 37. Fragmentos Inmutables de Archivos Multimedia Grandes (> 510 KB)
+    match /portalMediaChunks/{chunkId} {
+      allow get: if isValidId(chunkId) && (
+        existing().isPublic == true ||
+        (existing().accessScope == 'restricted_auth' && isVerified()) ||
+        (isVerified() && (existing().uploadedByUid == request.auth.uid || isAnyAdmin()))
+      );
+      allow list: if isAnyAdmin() || (isVerified() && resource.data.uploadedByUid == request.auth.uid);
+
+      allow create: if isValidId(chunkId)
+        && isVerified()
+        && isValidPortalMediaChunk(incoming(), chunkId)
+        && incoming().uploadedByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && (incoming().accessScope == 'owner_or_admin' || isAnyAdmin())
+        && existsAfter(/databases/$(database)/documents/portalMedia/$(incoming().mediaId))
+        && getAfter(/databases/$(database)/documents/portalMedia/$(incoming().mediaId)).data.uploadedByUid == incoming().uploadedByUid
+        && getAfter(/databases/$(database)/documents/portalMedia/$(incoming().mediaId)).data.isPublic == incoming().isPublic
+        && getAfter(/databases/$(database)/documents/portalMedia/$(incoming().mediaId)).data.accessScope == incoming().accessScope;
+
+      allow update: if isValidId(chunkId)
+        && isAnyAdmin()
+        && isValidPortalMediaChunk(incoming(), chunkId)
+        && incoming().chunkId == existing().chunkId
+        && incoming().mediaId == existing().mediaId
+        && incoming().chunkIndex == existing().chunkIndex
+        && incoming().base64Data == existing().base64Data
+        && incoming().uploadedByUid == existing().uploadedByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['isPublic', 'accessScope']);
+
+      allow delete: if isValidId(chunkId) && isMasterAdmin();
     }
   }
 }

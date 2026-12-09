@@ -14,6 +14,7 @@ import {
   ADMIN_MODULE_KEYS,
   checkFirestoreDocExists,
   fetchFirestoreRestDoc,
+  fetchFirestoreRestDocWithStatus,
   getFirebaseAdminAuth,
   isRemoteOrLocalSetupLocked,
   listAdminsViaRest,
@@ -95,10 +96,40 @@ export function validateSafeExternalUrl(rawUrl: string): { valid: boolean; reaso
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     return { valid: false, reason: 'Solo se permiten enlaces HTTP o HTTPS.' };
   }
-  if (isPrivateOrLocalHost(parsed.hostname)) {
+  const isPortalMediaLocalPath =
+    (parsed.hostname.toLowerCase() === 'localhost' || parsed.hostname === '127.0.0.1') &&
+    parsed.pathname.startsWith('/api/media/');
+  if (!isPortalMediaLocalPath && isPrivateOrLocalHost(parsed.hostname)) {
     return { valid: false, reason: 'No se permiten direcciones locales o privadas.' };
   }
   return { valid: true };
+}
+
+function extractCookieValue(req: Request, cookieName: string): string {
+  const cookieHeader = req.headers.cookie;
+  if (!cookieHeader) return '';
+  const parts = cookieHeader.split(';');
+  for (const part of parts) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    if (key === cookieName) {
+      try {
+        return decodeURIComponent(part.slice(eqIdx + 1).trim());
+      } catch {
+        return part.slice(eqIdx + 1).trim();
+      }
+    }
+  }
+  return '';
+}
+
+function isHttpsRequest(req: Request): boolean {
+  const xfProto = req.headers['x-forwarded-proto'];
+  if (typeof xfProto === 'string' && xfProto.toLowerCase().includes('https')) {
+    return true;
+  }
+  return req.secure;
 }
 
 function isResourceWithinValidityDates(
@@ -180,6 +211,160 @@ export function createApiRouter(): Router {
       service: 'unifexia-institutional-portal',
       timestamp: new Date().toISOString(),
     });
+  });
+
+  router.post(
+    '/auth/media-session',
+    verifyBearerToken,
+    (req: AuthenticatedRequest, res: Response) => {
+      const token = req.rawBearerToken || '';
+      const secure = isHttpsRequest(req);
+      const attrs = [
+        `unifexia_media_token=${encodeURIComponent(token)}`,
+        'Path=/api/media',
+        'HttpOnly',
+        'Max-Age=3300',
+        secure ? 'SameSite=None' : 'SameSite=Lax',
+      ];
+      if (secure) {
+        attrs.push('Secure');
+      }
+      res.setHeader('Set-Cookie', attrs.join('; '));
+      res.json({ ok: true });
+    },
+  );
+
+  router.post('/auth/media-session/clear', (req: Request, res: Response) => {
+    const secure = isHttpsRequest(req);
+    const attrs = [
+      'unifexia_media_token=',
+      'Path=/api/media',
+      'HttpOnly',
+      'Max-Age=0',
+      secure ? 'SameSite=None' : 'SameSite=Lax',
+    ];
+    if (secure) {
+      attrs.push('Secure');
+    }
+    res.setHeader('Set-Cookie', attrs.join('; '));
+    res.json({ ok: true });
+  });
+
+  router.get('/media/:mediaId', async (req: Request, res: Response) => {
+    const mediaId = typeof req.params.mediaId === 'string' ? req.params.mediaId.trim() : '';
+    if (!mediaId || !/^[a-zA-Z0-9_-]{3,128}$/.test(mediaId)) {
+      res.status(400).json({ error: 'Identificador multimedia inválido.' });
+      return;
+    }
+
+    const authHeader = req.headers.authorization;
+    const headerToken =
+      authHeader && authHeader.startsWith('Bearer ')
+        ? authHeader.slice('Bearer '.length).trim()
+        : '';
+    const cookieToken = extractCookieValue(req, 'unifexia_media_token');
+    const rawCandidateToken = headerToken || cookieToken;
+
+    let validToken: string | undefined;
+    if (rawCandidateToken) {
+      try {
+        await getFirebaseAdminAuth().verifyIdToken(rawCandidateToken);
+        validToken = rawCandidateToken;
+      } catch {
+        validToken = undefined;
+      }
+    }
+
+    const docRes = await fetchFirestoreRestDocWithStatus(
+      'portalMedia',
+      mediaId,
+      validToken,
+    );
+
+    if (docRes.status === 404) {
+      res.status(404).json({ error: 'El recurso multimedia solicitado no existe.' });
+      return;
+    }
+    if (docRes.status === 401 || docRes.status === 403 || !docRes.data) {
+      res.status(validToken ? 403 : 401).json({
+        error: 'No cuenta con autorización para acceder a este archivo.',
+      });
+      return;
+    }
+
+    const mediaDoc = docRes.data;
+    const allowedMime = new Set([
+      'application/pdf',
+      'image/png',
+      'image/jpeg',
+      'image/webp',
+    ]);
+    const contentType =
+      typeof mediaDoc.contentType === 'string' && allowedMime.has(mediaDoc.contentType)
+        ? mediaDoc.contentType
+        : 'application/octet-stream';
+    const rawFileName =
+      typeof mediaDoc.fileName === 'string' && mediaDoc.fileName.trim()
+        ? mediaDoc.fileName.trim()
+        : 'archivo';
+    const safeFileName = rawFileName.replace(/["\\\r\n]/g, '_').slice(0, 120);
+    const chunkCount =
+      typeof mediaDoc.chunkCount === 'number' && Number.isFinite(mediaDoc.chunkCount)
+        ? Math.max(0, Math.min(40, Math.floor(mediaDoc.chunkCount)))
+        : 0;
+    const isPublic = mediaDoc.isPublic === true;
+
+    let binaryBuffer: Buffer;
+    if (chunkCount === 0) {
+      const b64 = typeof mediaDoc.base64Data === 'string' ? mediaDoc.base64Data : '';
+      if (!b64) {
+        res.status(404).json({ error: 'El contenido del archivo está vacío.' });
+        return;
+      }
+      binaryBuffer = Buffer.from(b64, 'base64');
+    } else {
+      const chunkBuffers: Buffer[] = new Array<Buffer>(chunkCount);
+      const concurrency = 6;
+      for (let start = 0; start < chunkCount; start += concurrency) {
+        const end = Math.min(chunkCount, start + concurrency);
+        const batchIndices: number[] = [];
+        for (let idx = start; idx < end; idx += 1) {
+          batchIndices.push(idx);
+        }
+        const results = await Promise.all(
+          batchIndices.map((idx) =>
+            fetchFirestoreRestDocWithStatus(
+              'portalMediaChunks',
+              `${mediaId}_c${idx}`,
+              validToken,
+            ),
+          ),
+        );
+        for (let offset = 0; offset < results.length; offset += 1) {
+          const item = results[offset];
+          if (item.status !== 200 || !item.data || typeof item.data.base64Data !== 'string') {
+            res.status(item.status === 401 || item.status === 403 ? item.status : 502).json({
+              error: 'No fue posible reconstruir completamente el archivo multimedia.',
+            });
+            return;
+          }
+          chunkBuffers[batchIndices[offset]] = Buffer.from(item.data.base64Data, 'base64');
+        }
+      }
+      binaryBuffer = Buffer.concat(chunkBuffers);
+    }
+
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Content-Length', String(binaryBuffer.length));
+    res.setHeader('Content-Disposition', `inline; filename="${safeFileName}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (isPublic) {
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+    } else {
+      res.setHeader('Cache-Control', 'private, max-age=300');
+    }
+    res.status(200).send(binaryBuffer);
   });
 
   router.get('/system/capabilities', async (_req, res: Response) => {

@@ -4,7 +4,12 @@ import {
   COUNTRY_CATALOG,
   NATIONALITY_CATALOG,
 } from '../../lib/catalogs/countriesAndNationalities';
-import { uploadProtectedFile } from '../../lib/firebase/storage';
+import {
+  fetchAuthorizedMediaResponse,
+  isPortalMediaUrl,
+  resolvePortalMediaRequestUrl,
+  uploadProtectedFile,
+} from '../../lib/firebase/storage';
 import type { DynamicFormField, DynamicFormSection } from '../../types/portal';
 
 export function isDynamicFieldVisible(
@@ -482,10 +487,23 @@ export function DynamicFormRenderer({
                 </label>
               )}
             </div>
-            {field.type === 'photo' && strVal.startsWith('http') && (
+            {field.type === 'photo' && /^https?:\/\//i.test(strVal) && (
               <img
-                src={strVal}
+                src={resolvePortalMediaRequestUrl(strVal)}
                 alt={field.label}
+                onError={(e) => {
+                  const img = e.currentTarget;
+                  if (img.dataset.retried === '1' || !isPortalMediaUrl(strVal)) return;
+                  img.dataset.retried = '1';
+                  void fetchAuthorizedMediaResponse(strVal)
+                    .then((res) => (res.ok ? res.blob() : null))
+                    .then((blob) => {
+                      if (blob) {
+                        img.src = URL.createObjectURL(blob);
+                      }
+                    })
+                    .catch(() => {});
+                }}
                 className="h-16 w-16 object-cover border border-hairline rounded-sm"
               />
             )}

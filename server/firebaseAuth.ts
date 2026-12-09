@@ -443,11 +443,11 @@ export function buildFirestoreDocUrl(collectionName: string, docId: string): str
   )}/${encodeURIComponent(docId)}`;
 }
 
-export async function fetchFirestoreRestDoc(
+export async function fetchFirestoreRestDocWithStatus(
   collectionName: string,
   docId: string,
   rawBearerToken?: string,
-): Promise<Record<string, unknown> | null> {
+): Promise<{ status: number; data: Record<string, unknown> | null }> {
   try {
     const headers: Record<string, string> = {};
     if (rawBearerToken) {
@@ -458,13 +458,26 @@ export async function fetchFirestoreRestDoc(
       headers,
     });
     if (!res.ok) {
-      return null;
+      return { status: res.status, data: null };
     }
     const json = (await res.json()) as FirestoreRestDocument;
-    return decodeFirestoreDocument(json);
+    return { status: 200, data: decodeFirestoreDocument(json) };
   } catch {
-    return null;
+    return { status: 502, data: null };
   }
+}
+
+export async function fetchFirestoreRestDoc(
+  collectionName: string,
+  docId: string,
+  rawBearerToken?: string,
+): Promise<Record<string, unknown> | null> {
+  const result = await fetchFirestoreRestDocWithStatus(
+    collectionName,
+    docId,
+    rawBearerToken,
+  );
+  return result.data;
 }
 
 export async function checkFirestoreDocExists(

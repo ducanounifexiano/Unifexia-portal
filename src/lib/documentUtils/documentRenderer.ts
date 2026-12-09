@@ -7,6 +7,7 @@ import {
   type PDFFont,
   type PDFImage,
 } from 'pdf-lib';
+import { fetchAuthorizedMediaResponse } from '../firebase/storage';
 import type {
   DocumentFontFamily,
   DocumentFolioConfig,
@@ -943,7 +944,7 @@ async function embedImageIntoPdfDoc(
       /^https?:\/\//i.test(cleanSrc) ||
       (typeof window !== 'undefined' && cleanSrc.startsWith('/'))
     ) {
-      const res = await fetch(cleanSrc);
+      const res = await fetchAuthorizedMediaResponse(cleanSrc);
       if (!res.ok) {
         cache.set(cleanSrc, null);
         return null;
@@ -964,6 +965,49 @@ async function embedImageIntoPdfDoc(
       mime.includes('jpeg') ||
       mime.includes('jpg') ||
       (bytes[0] === 0xff && bytes[1] === 0xd8);
+    const isWebp =
+      mime.includes('webp') ||
+      (bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46);
+
+    if (isWebp && typeof document !== 'undefined' && typeof Blob !== 'undefined') {
+      try {
+        const ab = new ArrayBuffer(bytes.byteLength);
+        new Uint8Array(ab).set(bytes);
+        const blobUrl = URL.createObjectURL(new Blob([ab], { type: 'image/webp' }));
+        try {
+          const pngBytes = await new Promise<Uint8Array | null>((resolve) => {
+            const img = new Image();
+            img.onload = () => {
+              const canvas = document.createElement('canvas');
+              canvas.width = img.naturalWidth || img.width || 1;
+              canvas.height = img.naturalHeight || img.height || 1;
+              const ctx = canvas.getContext('2d');
+              if (!ctx) {
+                resolve(null);
+                return;
+              }
+              ctx.drawImage(img, 0, 0);
+              canvas.toBlob((outBlob) => {
+                if (!outBlob) {
+                  resolve(null);
+                  return;
+                }
+                void outBlob.arrayBuffer().then((buf) => resolve(new Uint8Array(buf)));
+              }, 'image/png');
+            };
+            img.onerror = () => resolve(null);
+            img.src = blobUrl;
+          });
+          if (pngBytes && pngBytes.byteLength > 0) {
+            bytes = pngBytes;
+          }
+        } finally {
+          URL.revokeObjectURL(blobUrl);
+        }
+      } catch {
+        // fallback normal debajo
+      }
+    }
 
     let embedded: PDFImage | null = null;
     if (isPng) {

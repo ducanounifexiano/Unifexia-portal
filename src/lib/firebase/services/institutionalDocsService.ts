@@ -13,7 +13,11 @@ import {
 } from 'firebase/firestore';
 import { auth, db } from '../config';
 import { handleFirestoreError, OperationType } from '../errorHandler';
-import { uploadProtectedFile } from '../storage';
+import {
+  extractPortalMediaId,
+  fetchAuthorizedMediaResponse,
+  uploadProtectedFile,
+} from '../storage';
 import { generateSafeId, sanitizeText } from '../../validation/schemas';
 import { normalizeVerificationCodeId } from '../../documentLabels';
 import {
@@ -1246,6 +1250,26 @@ export async function transitionInstitutionalDocumentStatus(input: {
     });
   }
 
+  const portalMediaId = docRecord.fileUrl ? extractPortalMediaId(docRecord.fileUrl) : null;
+  if (portalMediaId) {
+    const nextMediaScope = targetIsPublic ? 'public' : 'restricted_auth';
+    const mediaSnap = await getDoc(doc(db, 'portalMedia', portalMediaId)).catch(() => null);
+    if (mediaSnap?.exists()) {
+      const mediaData = mediaSnap.data() as { chunkCount?: number };
+      batch.update(doc(db, 'portalMedia', portalMediaId), {
+        isPublic: targetIsPublic,
+        accessScope: nextMediaScope,
+      });
+      const count = Number(mediaData.chunkCount || 0);
+      for (let idx = 0; idx < count; idx += 1) {
+        batch.update(doc(db, 'portalMediaChunks', `${portalMediaId}_c${idx}`), {
+          isPublic: targetIsPublic,
+          accessScope: nextMediaScope,
+        });
+      }
+    }
+  }
+
   const codeKey = normalizeVerificationCodeId(docRecord.verificationCode);
   const existingVerifSnap = await getDoc(doc(db, 'documentVerifications', docRecord.folio));
 
@@ -1401,9 +1425,9 @@ export async function fetchInstitutionalPdfBytes(
     }
   }
 
-  if (docRecord.fileUrl && docRecord.fileUrl.startsWith('https://')) {
+  if (docRecord.fileUrl && /^https?:\/\//i.test(docRecord.fileUrl)) {
     try {
-      const res = await fetch(docRecord.fileUrl);
+      const res = await fetchAuthorizedMediaResponse(docRecord.fileUrl);
       if (res.ok) {
         const buf = await res.arrayBuffer();
         return new Uint8Array(buf);
@@ -1439,7 +1463,7 @@ export async function downloadInstitutionalDocumentPdf(
     return;
   }
 
-  if (docRecord.fileUrl && docRecord.fileUrl.startsWith('https://')) {
+  if (docRecord.fileUrl && /^https?:\/\//i.test(docRecord.fileUrl)) {
     const anchor = document.createElement('a');
     anchor.href = docRecord.fileUrl;
     anchor.target = '_blank';

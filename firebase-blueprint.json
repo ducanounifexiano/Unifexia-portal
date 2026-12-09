@@ -1190,6 +1190,41 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["blobId", "docId", "fileName", "contentType", "fileSize", "sha256Checksum", "base64Data", "visibility", "isPublished", "isPublic", "createdByUid", "createdAt"]
+    },
+    "PortalMediaFile": {
+      "title": "PortalMediaFile",
+      "description": "Almacenamiento universal y respaldo automático de archivos multimedia y PDFs en Firestore cuando Firebase Storage no está disponible.",
+      "type": "object",
+      "properties": {
+        "mediaId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "folderPath": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "fileName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "contentType": { "type": "string", "enum": ["application/pdf", "image/png", "image/jpeg", "image/webp"] },
+        "fileSize": { "type": "integer", "minimum": 1, "maximum": 15728640 },
+        "chunkCount": { "type": "integer", "minimum": 0, "maximum": 40 },
+        "base64Data": { "type": "string", "maxLength": 800000 },
+        "isPublic": { "type": "boolean" },
+        "accessScope": { "type": "string", "enum": ["public", "restricted_auth", "owner_or_admin"] },
+        "uploadedByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["mediaId", "folderPath", "fileName", "contentType", "fileSize", "chunkCount", "base64Data", "isPublic", "accessScope", "uploadedByUid", "createdAt"]
+    },
+    "PortalMediaChunk": {
+      "title": "PortalMediaChunk",
+      "description": "Fragmento binario base64 para archivos mayores a 510 KB dentro del respaldo universal en Firestore.",
+      "type": "object",
+      "properties": {
+        "chunkId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "mediaId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "chunkIndex": { "type": "integer", "minimum": 0, "maximum": 39 },
+        "base64Data": { "type": "string", "minLength": 1, "maxLength": 800000 },
+        "isPublic": { "type": "boolean" },
+        "accessScope": { "type": "string", "enum": ["public", "restricted_auth", "owner_or_admin"] },
+        "uploadedByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["chunkId", "mediaId", "chunkIndex", "base64Data", "isPublic", "accessScope", "uploadedByUid", "createdAt"]
     }
   },
   "firestore": {
@@ -1234,6 +1269,8 @@
     "/portalConfig/{configId}": { "schema": { "$ref": "#/entities/PortalConfig" }, "description": "Configuración institucional, identidad visual publicada (public) y borrador (design_draft)." },
     "/portalPages/{locationKey}": { "schema": { "$ref": "#/entities/PortalPageConfig" }, "description": "Contenido visual y secciones publicadas por página o subpágina del portal público." },
     "/portalPageDrafts/{locationKey}": { "schema": { "$ref": "#/entities/PortalPageConfig" }, "description": "Borradores de edición de páginas y subpáginas restringidos al Administrador Maestro." },
-    "/systemSetup/{setupId}": { "schema": { "$ref": "#/entities/SystemSetupState" }, "description": "Control y bloqueo de configuración inicial del Administrador maestro." }
+    "/systemSetup/{setupId}": { "schema": { "$ref": "#/entities/SystemSetupState" }, "description": "Control y bloqueo de configuración inicial del Administrador maestro." },
+    "/portalMedia/{mediaId}": { "schema": { "$ref": "#/entities/PortalMediaFile" }, "description": "Almacenamiento y respaldo automático de imágenes y PDFs del portal." },
+    "/portalMediaChunks/{chunkId}": { "schema": { "$ref": "#/entities/PortalMediaChunk" }, "description": "Fragmentos de respaldo para archivos mayores a 510 KB." }
   }
 }
