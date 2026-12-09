@@ -746,13 +746,27 @@ export function interpolateTemplateText(
   text: string,
   variables: Record<string, string>,
 ): string {
-  return text.replace(/\{\{([a-zA-Z0-9_]+)\}\}/g, (full, key: string) => {
+  const lowerMap = new Map<string, string>();
+  for (const [k, v] of Object.entries(variables)) {
+    lowerMap.set(k.trim().toLowerCase(), v);
+  }
+
+  return text.replace(/\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g, (full, rawKey: string) => {
+    const key = rawKey.trim();
     const token = `{{${key}}}`;
     if (token in variables) {
       return variables[token];
     }
     if (key in variables) {
       return variables[key];
+    }
+    const lowerTokenVal = lowerMap.get(token.toLowerCase());
+    if (lowerTokenVal !== undefined) {
+      return lowerTokenVal;
+    }
+    const lowerKeyVal = lowerMap.get(key.toLowerCase());
+    if (lowerKeyVal !== undefined) {
+      return lowerKeyVal;
     }
     return full;
   });

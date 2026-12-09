@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -28,6 +28,7 @@ import {
   buildImmutableRenderedSnapshot,
   buildResolvedVariableMap,
   createDefaultPageFromPreset,
+  interpolateTemplateText,
   normalizeTemplatePages,
 } from '../../lib/documentUtils/documentRenderer';
 import { uploadProtectedFile } from '../../lib/firebase/storage';
@@ -122,12 +123,19 @@ export function DocumentTemplateDesigner({
 
   const [versionNote, setVersionNote] = useState('');
   const [showVersionHistory, setShowVersionHistory] = useState(false);
+  const [variableClickTarget, setVariableClickTarget] = useState<'insert_text' | 'new_block'>(
+    'insert_text',
+  );
+  const contentTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const selectedElement = useMemo(
     () =>
       activePage?.elements.find((el) => el.elementId === selectedElementId) ||
       null,
     [activePage, selectedElementId],
+  );
+  const isTextOrVariableSelected = Boolean(
+    selectedElement && (selectedElement.kind === 'text' || selectedElement.kind === 'variable'),
   );
 
   const availableTextVariables = useMemo(
@@ -238,7 +246,7 @@ export function DocumentTemplateDesigner({
       pageId: activePage.pageId,
       kind,
       label: label || `Elemento ${kind}`,
-      content: token || (kind === 'text' ? 'Texto institucional' : token),
+      content: token || (kind === 'text' ? 'Texto dinámico' : token),
       variableToken: token,
       resourceId: '',
       x: 14,
@@ -259,6 +267,17 @@ export function DocumentTemplateDesigner({
       elements: [...activePage.elements, newEl],
     });
     setSelectedElementId(elementId);
+    if (kind === 'text' || kind === 'variable') {
+      setVariableClickTarget('insert_text');
+      setTimeout(() => {
+        const ta = contentTextareaRef.current;
+        if (ta) {
+          ta.focus();
+          const len = ta.value.length;
+          ta.setSelectionRange(len, len);
+        }
+      }, 40);
+    }
   };
 
   const updateTemplateElement = (
@@ -271,6 +290,74 @@ export function DocumentTemplateDesigner({
         el.elementId === elementId ? { ...el, ...patch } : el,
       ),
     });
+  };
+
+  const insertVariableIntoSelectedText = (token: string) => {
+    if (!selectedElement || readOnly) return;
+    if (selectedElement.kind !== 'text' && selectedElement.kind !== 'variable') return;
+    if (token.includes('{{firma_digital}}')) {
+      onError?.(
+        'Variable prohibida: utilice {{firma_autoridad_emisora}} asociada a una firma gráfica.',
+      );
+      return;
+    }
+    if (!includeFormVariables && (token.includes('{{destinatario}}') || /\{\{campo_/.test(token))) {
+      onError?.(
+        'Los documentos descargables solo admiten variables institucionales de emisión y verificación.',
+      );
+      return;
+    }
+
+    const currentText = selectedElement.content || selectedElement.variableToken || '';
+    const textarea = contentTextareaRef.current;
+    let nextText = '';
+    let nextCursor = currentText.length + token.length;
+
+    if (textarea && document.activeElement === textarea) {
+      const start = textarea.selectionStart ?? currentText.length;
+      const end = textarea.selectionEnd ?? start;
+      nextText = `${currentText.slice(0, start)}${token}${currentText.slice(end)}`;
+      nextCursor = start + token.length;
+    } else if (textarea && typeof textarea.selectionStart === 'number') {
+      const start = textarea.selectionStart;
+      const end = textarea.selectionEnd ?? start;
+      // Si sigue el texto inicial por defecto sin editar y está al inicio, sustituye o agrega con espacio
+      const isDefaultPlaceholderText =
+        currentText === 'Texto dinámico' || currentText === 'Texto institucional';
+      if (isDefaultPlaceholderText && start === 0 && end === 0) {
+        nextText = `${currentText} ${token}`;
+        nextCursor = nextText.length;
+      } else {
+        nextText = `${currentText.slice(0, start)}${token}${currentText.slice(end)}`;
+        nextCursor = start + token.length;
+      }
+    } else {
+      const needsSpace =
+        currentText.length > 0 && !/[\s\n]$/.test(currentText);
+      nextText = `${currentText}${needsSpace ? ' ' : ''}${token}`;
+      nextCursor = nextText.length;
+    }
+
+    updateTemplateElement(selectedElement.elementId, {
+      content: nextText,
+    });
+
+    setTimeout(() => {
+      const ta = contentTextareaRef.current;
+      if (ta) {
+        ta.focus();
+        const safePos = Math.min(nextCursor, ta.value.length);
+        ta.setSelectionRange(safePos, safePos);
+      }
+    }, 20);
+  };
+
+  const handleVariableChipClick = (token: string, label: string) => {
+    if (isTextOrVariableSelected && variableClickTarget === 'insert_text') {
+      insertVariableIntoSelectedText(token);
+      return;
+    }
+    addTemplateElement('variable', token, label);
   };
 
   const removeTemplateElement = (elementId: string) => {
@@ -898,10 +985,11 @@ export function DocumentTemplateDesigner({
                   <div className="flex flex-wrap gap-1.5">
                     <button
                       type="button"
-                      onClick={() => addTemplateElement('text', '', 'Texto fijo')}
-                      className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold border border-hairline rounded-sm bg-canvas hover:bg-white cursor-pointer"
+                      onClick={() => addTemplateElement('text', '', 'Texto dinámico')}
+                      className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold border border-sovereign-blue/40 rounded-sm bg-canvas text-navy-deep hover:bg-white cursor-pointer"
+                      title="Añade un bloque de texto que permite combinar redacción libre y {{variables}} dinámicas"
                     >
-                      <Plus className="w-3 h-3" /> Texto fijo
+                      <Plus className="w-3 h-3" /> Texto dinámico
                     </button>
                     <button
                       type="button"
@@ -951,18 +1039,51 @@ export function DocumentTemplateDesigner({
                     </button>
                   </div>
 
-                  <div className="space-y-1.5">
-                    <div className="text-[11px] font-semibold text-ink-muted">
-                      {includeFormVariables
-                        ? 'Variables institucionales y de formulario:'
-                        : 'Variables institucionales permitidas (sin variables de solicitud ni destinatario):'}
+                  <div className="space-y-2 border-t border-hairline pt-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-ink-muted">
+                        {includeFormVariables
+                          ? 'Variables institucionales y de formulario:'
+                          : 'Variables institucionales permitidas:'}
+                      </span>
+                      {isTextOrVariableSelected && (
+                        <div className="inline-flex border border-hairline rounded-sm overflow-hidden text-[10px]">
+                          <button
+                            type="button"
+                            onClick={() => setVariableClickTarget('insert_text')}
+                            className={`px-2 py-1 font-semibold cursor-pointer ${
+                              variableClickTarget === 'insert_text'
+                                ? 'bg-sovereign-blue text-white'
+                                : 'bg-canvas text-ink-muted hover:text-navy-deep'
+                            }`}
+                          >
+                            Insertar en texto
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setVariableClickTarget('new_block')}
+                            className={`px-2 py-1 font-semibold border-l border-hairline cursor-pointer ${
+                              variableClickTarget === 'new_block'
+                                ? 'bg-sovereign-blue text-white'
+                                : 'bg-canvas text-ink-muted hover:text-navy-deep'
+                            }`}
+                          >
+                            Bloque suelto
+                          </button>
+                        </div>
+                      )}
                     </div>
+                    <p className="text-[10px] text-ink-muted">
+                      {isTextOrVariableSelected && variableClickTarget === 'insert_text'
+                        ? `Haga clic en cualquier variable para insertarla dentro de «${selectedElement?.label}» en la posición del cursor.`
+                        : 'Haga clic en una variable para añadirla como bloque independiente (o seleccione un bloque de texto para insertarla dentro).'}
+                    </p>
                     <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
                       {availableTextVariables.map((v) => (
                         <button
                           key={v.token}
                           type="button"
-                          onClick={() => addTemplateElement('variable', v.token, v.label)}
+                          onClick={() => handleVariableChipClick(v.token, v.label)}
                           className="px-2 py-1 text-[11px] font-mono border border-hairline rounded-sm bg-canvas text-sovereign-blue hover:bg-white cursor-pointer"
                           title={v.description}
                         >
@@ -975,13 +1096,10 @@ export function DocumentTemplateDesigner({
                             key={f.fieldId}
                             type="button"
                             onClick={() =>
-                              addTemplateElement(
-                                'variable',
-                                `{{${f.variableKey}}}`,
-                                f.label,
-                              )
+                              handleVariableChipClick(`{{${f.variableKey}}}`, f.label)
                             }
                             className="px-2 py-1 text-[11px] font-mono border border-gold-trim rounded-sm bg-canvas text-gold-dark hover:bg-white cursor-pointer"
+                            title={`Campo de formulario: ${f.label}`}
                           >
                             {`{{${f.variableKey}}}`}
                           </button>
@@ -990,98 +1108,15 @@ export function DocumentTemplateDesigner({
                   </div>
                 </div>
 
-                <div className="bg-surface border border-hairline rounded-sm p-4 space-y-2.5">
-                  <div className="text-xs font-bold uppercase tracking-[0.08em] text-navy-deep flex items-center justify-between border-b border-hairline pb-2">
-                    <span className="inline-flex items-center gap-1.5">
-                      <Layers className="w-4 h-4 text-sovereign-blue" />
-                      2. Capas de «{activePage.label}»
-                    </span>
-                    <span className="text-[11px] font-normal text-ink-muted">
-                      {activePage.elements.length} elemento(s)
-                    </span>
-                  </div>
-
-                  {activePage.elements.length === 0 ? (
-                    <p className="text-xs text-ink-muted py-2">
-                      Esta página no contiene elementos aún. Agregue un bloque arriba.
-                    </p>
-                  ) : (
-                    <div className="space-y-1 max-h-44 overflow-y-auto pr-0.5">
-                      {[...activePage.elements]
-                        .sort((a, b) => (b.zIndex ?? 1) - (a.zIndex ?? 1))
-                        .map((el) => {
-                          const active = el.elementId === selectedElementId;
-                          return (
-                            <div
-                              key={el.elementId}
-                              className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-sm border text-xs ${
-                                active
-                                  ? 'bg-sovereign-blue/10 border-sovereign-blue text-navy-deep'
-                                  : 'bg-canvas border-hairline text-navy-deep'
-                              }`}
-                            >
-                              <button
-                                type="button"
-                                onClick={() => setSelectedElementId(el.elementId)}
-                                className="flex-1 min-w-0 text-left truncate cursor-pointer"
-                              >
-                                <span className="font-mono text-[10px] text-ink-muted mr-1.5">
-                                  Z{el.zIndex ?? 2}
-                                </span>
-                                <span className="font-semibold">{el.label}</span>
-                              </button>
-                              <div className="flex items-center gap-1 shrink-0">
-                                <button
-                                  type="button"
-                                  onClick={() => handleShiftElementLayer(el.elementId, 1)}
-                                  className="p-1 border border-hairline rounded-sm bg-surface hover:bg-white cursor-pointer"
-                                  title="Subir capa"
-                                >
-                                  <ArrowUp className="w-3 h-3" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    handleShiftElementLayer(el.elementId, -1)
-                                  }
-                                  className="p-1 border border-hairline rounded-sm bg-surface hover:bg-white cursor-pointer"
-                                  title="Bajar capa"
-                                >
-                                  <ArrowDown className="w-3 h-3" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    updateTemplateElement(el.elementId, {
-                                      locked: !el.locked,
-                                    })
-                                  }
-                                  className="p-1 border border-hairline rounded-sm bg-surface hover:bg-white cursor-pointer"
-                                  title={el.locked ? 'Desbloquear' : 'Bloquear'}
-                                >
-                                  {el.locked ? (
-                                    <Lock className="w-3 h-3 text-amber-700" />
-                                  ) : (
-                                    <Unlock className="w-3 h-3 text-ink-muted" />
-                                  )}
-                                </button>
-                              </div>
-                            </div>
-                          );
-                        })}
-                    </div>
-                  )}
-                </div>
-
                 <div className="bg-surface border border-hairline rounded-sm p-4 space-y-3 text-xs">
                   <div className="text-xs font-bold uppercase tracking-[0.08em] text-navy-deep border-b border-hairline pb-2">
-                    3. Propiedades del elemento seleccionado
+                    2. Propiedades del elemento seleccionado
                   </div>
 
                   {!selectedElement ? (
-                    <div className="text-xs text-ink-muted py-5 text-center">
-                      Seleccione un elemento en el lienzo o en «Capas» para editar su
-                      contenido, tipografía, firma/sello, posición y dimensiones.
+                    <div className="text-xs text-ink-muted py-4 text-center">
+                      Seleccione un elemento en el lienzo o en «Capas», o pulse «+ Texto
+                      dinámico» arriba para redactar texto con variables.
                     </div>
                   ) : (
                     <div className="space-y-3.5">
@@ -1142,23 +1177,77 @@ export function DocumentTemplateDesigner({
                         selectedElement.kind === 'variable') && (
                         <div className="space-y-3 border-t border-hairline pt-3">
                           <div className="font-semibold text-navy-deep">
-                            Texto y tipografía
+                            Texto dinámico y tipografía
                           </div>
+
+                          <div className="space-y-1.5 bg-canvas border border-hairline p-2.5 rounded-sm">
+                            <div className="text-[11px] font-semibold text-navy-deep">
+                              Insertar variable dentro del texto (en el cursor):
+                            </div>
+                            <div className="flex flex-wrap gap-1 max-h-24 overflow-y-auto">
+                              {availableTextVariables.map((v) => (
+                                <button
+                                  key={`inline-${v.token}`}
+                                  type="button"
+                                  onClick={() => insertVariableIntoSelectedText(v.token)}
+                                  className="px-1.5 py-0.5 text-[10px] font-mono border border-hairline rounded-sm bg-surface text-sovereign-blue hover:bg-white cursor-pointer"
+                                  title={`${v.label}: ${v.description}`}
+                                >
+                                  + {v.token}
+                                </button>
+                              ))}
+                              {includeFormVariables &&
+                                formFields.map((f) => (
+                                  <button
+                                    key={`inline-${f.fieldId}`}
+                                    type="button"
+                                    onClick={() =>
+                                      insertVariableIntoSelectedText(`{{${f.variableKey}}}`)
+                                    }
+                                    className="px-1.5 py-0.5 text-[10px] font-mono border border-gold-trim rounded-sm bg-surface text-gold-dark hover:bg-white cursor-pointer"
+                                    title={`Insertar campo: ${f.label}`}
+                                  >
+                                    + {`{{${f.variableKey}}}`}
+                                  </button>
+                                ))}
+                            </div>
+                          </div>
+
                           <label className="block space-y-1">
                             <span className="text-ink-muted block">
-                              Contenido / Variables
+                              Contenido (acepta texto libre y variables {'{{...}}'} mezcladas)
                             </span>
                             <textarea
-                              rows={3}
+                              ref={contentTextareaRef}
+                              rows={4}
                               value={selectedElement.content}
                               onChange={(e) =>
                                 updateTemplateElement(selectedElement.elementId, {
                                   content: e.target.value,
                                 })
                               }
+                              placeholder="Ejemplo: Se certifica que {{destinatario}} queda registrado bajo folio {{folio}}..."
                               className="w-full px-2.5 py-1.5 border border-hairline rounded-sm bg-canvas font-sans"
                             />
                           </label>
+
+                          {/\{\{[^}]+\}\}/.test(
+                            selectedElement.content || selectedElement.variableToken || '',
+                          ) && (
+                            <div className="bg-canvas border border-hairline px-2.5 py-2 rounded-sm space-y-0.5">
+                              <div className="text-[10px] font-semibold uppercase tracking-[0.06em] text-ink-muted">
+                                Vista previa interpolada
+                              </div>
+                              <div className="text-[11px] text-navy-deep whitespace-pre-line break-words">
+                                {interpolateTemplateText(
+                                  selectedElement.content ||
+                                    selectedElement.variableToken ||
+                                    '',
+                                  designerPreviewSnapshot.resolvedVariables,
+                                )}
+                              </div>
+                            </div>
+                          )}
 
                           <div className="grid grid-cols-2 gap-2">
                             <label className="space-y-1">
@@ -1584,6 +1673,89 @@ export function DocumentTemplateDesigner({
                           ))}
                         </div>
                       </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="bg-surface border border-hairline rounded-sm p-4 space-y-2.5">
+                  <div className="text-xs font-bold uppercase tracking-[0.08em] text-navy-deep flex items-center justify-between border-b border-hairline pb-2">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Layers className="w-4 h-4 text-sovereign-blue" />
+                      3. Capas de «{activePage.label}»
+                    </span>
+                    <span className="text-[11px] font-normal text-ink-muted">
+                      {activePage.elements.length} elemento(s)
+                    </span>
+                  </div>
+
+                  {activePage.elements.length === 0 ? (
+                    <p className="text-xs text-ink-muted py-2">
+                      Esta página no contiene elementos aún. Agregue un bloque arriba.
+                    </p>
+                  ) : (
+                    <div className="space-y-1 max-h-44 overflow-y-auto pr-0.5">
+                      {[...activePage.elements]
+                        .sort((a, b) => (b.zIndex ?? 1) - (a.zIndex ?? 1))
+                        .map((el) => {
+                          const active = el.elementId === selectedElementId;
+                          return (
+                            <div
+                              key={el.elementId}
+                              className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-sm border text-xs ${
+                                active
+                                  ? 'bg-sovereign-blue/10 border-sovereign-blue text-navy-deep'
+                                  : 'bg-canvas border-hairline text-navy-deep'
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => setSelectedElementId(el.elementId)}
+                                className="flex-1 min-w-0 text-left truncate cursor-pointer"
+                              >
+                                <span className="font-mono text-[10px] text-ink-muted mr-1.5">
+                                  Z{el.zIndex ?? 2}
+                                </span>
+                                <span className="font-semibold">{el.label}</span>
+                              </button>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => handleShiftElementLayer(el.elementId, 1)}
+                                  className="p-1 border border-hairline rounded-sm bg-surface hover:bg-white cursor-pointer"
+                                  title="Subir capa"
+                                >
+                                  <ArrowUp className="w-3 h-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleShiftElementLayer(el.elementId, -1)
+                                  }
+                                  className="p-1 border border-hairline rounded-sm bg-surface hover:bg-white cursor-pointer"
+                                  title="Bajar capa"
+                                >
+                                  <ArrowDown className="w-3 h-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    updateTemplateElement(el.elementId, {
+                                      locked: !el.locked,
+                                    })
+                                  }
+                                  className="p-1 border border-hairline rounded-sm bg-surface hover:bg-white cursor-pointer"
+                                  title={el.locked ? 'Desbloquear' : 'Bloquear'}
+                                >
+                                  {el.locked ? (
+                                    <Lock className="w-3 h-3 text-amber-700" />
+                                  ) : (
+                                    <Unlock className="w-3 h-3 text-ink-muted" />
+                                  )}
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
                     </div>
                   )}
                 </div>
