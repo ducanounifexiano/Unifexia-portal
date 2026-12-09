@@ -13,7 +13,7 @@ import {
 } from 'firebase/firestore';
 import { auth, db } from '../config';
 import { handleFirestoreError, OperationType } from '../errorHandler';
-import { generateSafeId, sanitizeText } from '../../validation/schemas';
+import { generateSafeId, sanitizeText, stripUndefinedDeep } from '../../validation/schemas';
 import {
   mapLegacyCategoryToOfficial,
   normalizeServiceCategories,
@@ -245,7 +245,7 @@ export async function createDocumentServiceShell(input: {
 
   const path = `documentServices/${serviceId}`;
   try {
-    await setDoc(doc(db, 'documentServices', serviceId), payload);
+    await setDoc(doc(db, 'documentServices', serviceId), stripUndefinedDeep(payload));
     await writeAuditLog({
       actorUid: input.actorUid,
       actorEmail: input.actorEmail,
@@ -326,69 +326,72 @@ export async function saveDocumentServiceConfig(
 
   const path = `documentServices/${service.serviceId}`;
   try {
-    await updateDoc(doc(db, 'documentServices', service.serviceId), {
-      code: sanitizeText(patch.code ?? service.code, 48).toUpperCase(),
-      name: sanitizeText(patch.name ?? service.name, 180),
-      category: primaryCategory,
-      categories: nextCategories,
-      needsCategoryReview:
-        patch.needsCategoryReview !== undefined
-          ? patch.needsCategoryReview
-          : nextCategories.length === 0,
-      shortDescription: sanitizeText(
-        patch.shortDescription ?? service.shortDescription,
-        1200,
-      ),
-      eyebrow: sanitizeText(patch.eyebrow ?? service.eyebrow, 80),
-      ctaLabel: sanitizeText(patch.ctaLabel ?? service.ctaLabel, 100),
-      visibilityScope: nextVisibilityScope,
-      locations: nextLocations.slice(0, 20),
-      allowedAccountCategories: (
-        patch.allowedAccountCategories ?? service.allowedAccountCategories
-      ).slice(0, 10),
-      requiredStatusIds: Array.from(
-        new Set(
-          (patch.requiredStatusIds ?? service.requiredStatusIds ?? [])
-            .map((id) => sanitizeText(id, 128))
-            .filter(Boolean),
+    await updateDoc(
+      doc(db, 'documentServices', service.serviceId),
+      stripUndefinedDeep({
+        code: sanitizeText(patch.code ?? service.code, 48).toUpperCase(),
+        name: sanitizeText(patch.name ?? service.name, 180),
+        category: primaryCategory,
+        categories: nextCategories,
+        needsCategoryReview:
+          patch.needsCategoryReview !== undefined
+            ? patch.needsCategoryReview
+            : nextCategories.length === 0,
+        shortDescription: sanitizeText(
+          patch.shortDescription ?? service.shortDescription,
+          1200,
         ),
-      ).slice(0, 15),
-      status: nextStatus,
-      generalRules: sanitizeText(patch.generalRules ?? service.generalRules, 2000),
-      issuerEntityId: sanitizeText(patch.issuerEntityId ?? service.issuerEntityId, 128),
-      issuerEntityName: sanitizeText(
-        patch.issuerEntityName ?? service.issuerEntityName,
-        180,
-      ),
-      issuerAuthorityId: sanitizeText(
-        patch.issuerAuthorityId ?? service.issuerAuthorityId,
-        128,
-      ),
-      issuerAuthorityName: sanitizeText(
-        patch.issuerAuthorityName ?? service.issuerAuthorityName,
-        180,
-      ),
-      issuerAuthorityTitle: sanitizeText(
-        patch.issuerAuthorityTitle ?? service.issuerAuthorityTitle,
-        160,
-      ),
-      requiresForm: patch.requiresForm ?? service.requiresForm,
-      formFields: (patch.formFields ?? service.formFields).slice(0, 40),
-      formSections: (patch.formSections ?? service.formSections ?? []).slice(0, 20),
-      folioConfig: nextFolioConfig,
-      templateConfig: templateToSave,
-      emissionConfig: nextEmission,
-      servicePermissions: patch.servicePermissions ?? service.servicePermissions,
-      ...(nextStatus === 'archived'
-        ? {
-            archivedAtISO: patch.archivedAtISO || service.archivedAtISO || new Date().toISOString(),
-            archivedByUid: patch.archivedByUid || service.archivedByUid || actorUid,
-          }
-        : {}),
-      orderIndex: patch.orderIndex ?? service.orderIndex,
-      updatedByUid: actorUid,
-      updatedAt: serverTimestamp(),
-    });
+        eyebrow: sanitizeText(patch.eyebrow ?? service.eyebrow, 80),
+        ctaLabel: sanitizeText(patch.ctaLabel ?? service.ctaLabel, 100),
+        visibilityScope: nextVisibilityScope,
+        locations: nextLocations.slice(0, 20),
+        allowedAccountCategories: (
+          patch.allowedAccountCategories ?? service.allowedAccountCategories
+        ).slice(0, 10),
+        requiredStatusIds: Array.from(
+          new Set(
+            (patch.requiredStatusIds ?? service.requiredStatusIds ?? [])
+              .map((id) => sanitizeText(id, 128))
+              .filter(Boolean),
+          ),
+        ).slice(0, 15),
+        status: nextStatus,
+        generalRules: sanitizeText(patch.generalRules ?? service.generalRules, 2000),
+        issuerEntityId: sanitizeText(patch.issuerEntityId ?? service.issuerEntityId, 128),
+        issuerEntityName: sanitizeText(
+          patch.issuerEntityName ?? service.issuerEntityName,
+          180,
+        ),
+        issuerAuthorityId: sanitizeText(
+          patch.issuerAuthorityId ?? service.issuerAuthorityId,
+          128,
+        ),
+        issuerAuthorityName: sanitizeText(
+          patch.issuerAuthorityName ?? service.issuerAuthorityName,
+          180,
+        ),
+        issuerAuthorityTitle: sanitizeText(
+          patch.issuerAuthorityTitle ?? service.issuerAuthorityTitle,
+          160,
+        ),
+        requiresForm: patch.requiresForm ?? service.requiresForm,
+        formFields: (patch.formFields ?? service.formFields).slice(0, 40),
+        formSections: (patch.formSections ?? service.formSections ?? []).slice(0, 20),
+        folioConfig: nextFolioConfig,
+        templateConfig: templateToSave,
+        emissionConfig: nextEmission,
+        servicePermissions: patch.servicePermissions ?? service.servicePermissions,
+        ...(nextStatus === 'archived'
+          ? {
+              archivedAtISO: patch.archivedAtISO || service.archivedAtISO || new Date().toISOString(),
+              archivedByUid: patch.archivedByUid || service.archivedByUid || actorUid,
+            }
+          : {}),
+        orderIndex: patch.orderIndex ?? service.orderIndex,
+        updatedByUid: actorUid,
+        updatedAt: serverTimestamp(),
+      }),
+    );
 
     await writeAuditLog({
       actorUid,

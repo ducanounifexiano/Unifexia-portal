@@ -18,6 +18,7 @@ import {
   generateSafeId,
   isSafeHttpUrl,
   sanitizeText,
+  stripUndefinedDeep,
 } from '../../validation/schemas';
 import type {
   AccountCategory,
@@ -1807,12 +1808,13 @@ export async function saveCall(input: {
       updatedAt: serverTimestamp(),
     };
 
+    const sanitizedBase = stripUndefinedDeep(baseFields);
     if (snap.exists()) {
-      await updateDoc(ref, baseFields);
+      await updateDoc(ref, sanitizedBase);
     } else {
       await setDoc(ref, {
         callId,
-        ...baseFields,
+        ...sanitizedBase,
         resultsPublished: false,
         resultsSummary: '',
         createdByUid: input.actorUid,

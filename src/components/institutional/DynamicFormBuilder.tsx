@@ -116,10 +116,11 @@ export function DynamicFormBuilder({
 
   const handleAddSection = () => {
     if (!onChangeSections || !newSectionTitle.trim()) return;
+    const cleanDesc = newSectionDesc.trim();
     const nextSec: DynamicFormSection = {
       sectionId: generateSafeId('sec'),
       title: newSectionTitle.trim(),
-      description: newSectionDesc.trim() || undefined,
+      ...(cleanDesc ? { description: cleanDesc } : {}),
       orderIndex: sections.length,
     };
     onChangeSections([...sections, nextSec]);
@@ -135,7 +136,12 @@ export function DynamicFormBuilder({
         .map((s, idx) => ({ ...s, orderIndex: idx })),
     );
     onChange(
-      fields.map((f) => (f.sectionId === sectionId ? { ...f, sectionId: '' } : f)),
+      fields.map((f) => {
+        if (f.sectionId !== sectionId) return f;
+        const copy = { ...f };
+        delete copy.sectionId;
+        return copy;
+      }),
     );
   };
 
@@ -165,15 +171,17 @@ export function DynamicFormBuilder({
           .filter(Boolean)
       : undefined;
 
+    const cleanPlaceholder = newPlaceholder.trim();
+    const cleanHelpText = newHelpText.trim();
     const entry: DynamicFormField = {
       fieldId: generateSafeId('fld'),
       label,
       variableKey,
       type: newType,
       required: newRequired,
-      placeholder: newPlaceholder.trim() || undefined,
-      helpText: newHelpText.trim() || undefined,
-      sectionId: newSectionId || undefined,
+      ...(cleanPlaceholder ? { placeholder: cleanPlaceholder } : {}),
+      ...(cleanHelpText ? { helpText: cleanHelpText } : {}),
+      ...(newSectionId ? { sectionId: newSectionId } : {}),
       orderIndex: fields.length,
       ...(options && options.length > 0 ? { options } : {}),
     };
@@ -196,7 +204,15 @@ export function DynamicFormBuilder({
 
   const updateField = (index: number, patch: Partial<DynamicFormField>) => {
     const copy = [...fields];
-    copy[index] = { ...copy[index], ...patch };
+    const nextField: DynamicFormField = { ...copy[index] };
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === undefined) {
+        delete nextField[k as keyof DynamicFormField];
+      } else {
+        (nextField as unknown as Record<string, unknown>)[k] = v;
+      }
+    }
+    copy[index] = nextField;
     onChange(copy);
   };
 
