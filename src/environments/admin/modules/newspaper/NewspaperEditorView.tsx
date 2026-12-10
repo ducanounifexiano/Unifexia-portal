@@ -720,10 +720,14 @@ export function NewspaperEditorView({
                   <span>{uploadingCover ? 'Subiendo portada...' : 'Subir imagen de portada'}</span>
                   <input
                     type="file"
-                    accept="image/png,image/jpeg,image/webp"
+                    accept="image/*"
                     disabled={!canEdit || uploadingCover}
                     className="sr-only"
-                    onChange={(e) => void handleUploadCover(e.target.files?.[0] ?? null)}
+                    onChange={(e) => {
+                      const file = e.target.files?.[0] ?? null;
+                      e.currentTarget.value = '';
+                      void handleUploadCover(file);
+                    }}
                   />
                 </label>
                 {mainImageUrl && canEdit && (
@@ -837,12 +841,14 @@ export function NewspaperEditorView({
                     <span>{uploadingGallery ? 'Subiendo...' : 'Subir'}</span>
                     <input
                       type="file"
-                      accept="image/png,image/jpeg,image/webp"
+                      accept="image/*"
                       disabled={!canEdit || uploadingGallery}
                       className="sr-only"
-                      onChange={(e) =>
-                        void handleUploadGalleryImage(e.target.files?.[0] ?? null)
-                      }
+                      onChange={(e) => {
+                        const file = e.target.files?.[0] ?? null;
+                        e.currentTarget.value = '';
+                        void handleUploadGalleryImage(file);
+                      }}
                     />
                   </label>
                 </div>
@@ -1006,7 +1012,11 @@ export function NewspaperEditorView({
                       accept=".pdf,application/pdf"
                       disabled={!canEdit || uploadingPdf}
                       className="sr-only"
-                      onChange={(e) => void handleUploadPdf(e.target.files?.[0] ?? null)}
+                      onChange={(e) => {
+                        const file = e.target.files?.[0] ?? null;
+                        e.currentTarget.value = '';
+                        void handleUploadPdf(file);
+                      }}
                     />
                   </label>
                 </div>

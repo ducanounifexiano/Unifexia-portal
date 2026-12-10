@@ -480,9 +480,11 @@ export function DynamicFormRenderer({
                     accept={field.type === 'photo' ? 'image/*' : '.pdf,image/*'}
                     disabled={disabled || uploadingKey === field.variableKey}
                     className="sr-only"
-                    onChange={(e) =>
-                      void handleFileUpload(field, e.target.files?.[0] ?? null)
-                    }
+                    onChange={(e) => {
+                      const file = e.target.files?.[0] ?? null;
+                      e.currentTarget.value = '';
+                      void handleFileUpload(field, file);
+                    }}
                   />
                 </label>
               )}
@@ -491,6 +493,12 @@ export function DynamicFormRenderer({
               <img
                 src={resolvePortalMediaRequestUrl(strVal)}
                 alt={field.label}
+                onLoad={(e) => {
+                  const src = e.currentTarget.src;
+                  if (src.startsWith('blob:')) {
+                    URL.revokeObjectURL(src);
+                  }
+                }}
                 onError={(e) => {
                   const img = e.currentTarget;
                   if (img.dataset.retried === '1' || !isPortalMediaUrl(strVal)) return;

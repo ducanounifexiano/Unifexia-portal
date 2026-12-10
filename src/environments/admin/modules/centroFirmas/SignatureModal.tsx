@@ -14,6 +14,7 @@ import {
   DEFAULT_CLEAN_OPTIONS,
   DEFAULT_CROP_RECT,
   exportTrimmedCanvasPng,
+  isSupportedImageFile,
   readFileAsDataUrl,
   type NormalizedCropRect,
 } from '../../../../lib/documentUtils/signatureCanvas';
@@ -38,8 +39,7 @@ interface DrawnStroke {
   points: Array<{ x: number; y: number }>;
 }
 
-const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
-const MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
+const MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
 
 interface SignatureModalProps {
   isOpen: boolean;
@@ -319,13 +319,14 @@ export function SignatureModal({
   const handleUploadFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     setLocalError(null);
     const file = e.target.files?.[0];
+    e.currentTarget.value = '';
     if (!file) return;
-    if (!ALLOWED_IMAGE_MIMES.has(file.type)) {
+    if (!isSupportedImageFile(file)) {
       setLocalError('Formato inválido. Use únicamente archivos PNG, JPG o WebP.');
       return;
     }
     if (file.size > MAX_UPLOAD_BYTES) {
-      setLocalError('El archivo supera el límite de 8 MB.');
+      setLocalError('El archivo supera el límite de 15 MB.');
       return;
     }
     setOrigFile(file);
@@ -800,7 +801,7 @@ export function SignatureModal({
                       </span>
                       <input
                         type="file"
-                        accept="image/png,image/jpeg,image/webp"
+                        accept="image/*"
                         onChange={handleUploadFile}
                         className="block w-full text-xs text-ink-muted"
                       />

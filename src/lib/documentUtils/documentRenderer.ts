@@ -1,11 +1,7 @@
-import QRCode from 'qrcode';
-import {
+import type {
   PDFDocument,
-  StandardFonts,
-  degrees,
-  rgb,
-  type PDFFont,
-  type PDFImage,
+  PDFFont,
+  PDFImage,
 } from 'pdf-lib';
 import { fetchAuthorizedMediaResponse } from '../firebase/storage';
 import type {
@@ -889,6 +885,7 @@ export async function generateQrDataUrlForDocument(
   )}`;
   const fullUrl =
     typeof window !== 'undefined' ? `${window.location.origin}${verifyPath}` : verifyPath;
+  const { default: QRCode } = await import('qrcode');
   return QRCode.toDataURL(fullUrl, {
     width: 240,
     margin: 1,
@@ -1106,10 +1103,10 @@ export async function buildRealPdfBytes(input: {
   const pages = normalizeTemplatePages(templateConfig);
   const assetMap = new Map(assets.map((a) => [a.resourceId, a]));
 
-  const qrDataUrl = await generateQrDataUrlForDocument(
-    input.folio,
-    input.verificationCode,
-  ).catch(() => '');
+  const [{ PDFDocument, StandardFonts, degrees, rgb }, qrDataUrl] = await Promise.all([
+    import('pdf-lib'),
+    generateQrDataUrlForDocument(input.folio, input.verificationCode).catch(() => ''),
+  ]);
 
   const pdfDoc = await PDFDocument.create();
   pdfDoc.setTitle(`${input.title} — ${input.folio}`);

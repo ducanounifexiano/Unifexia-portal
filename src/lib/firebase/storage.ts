@@ -21,6 +21,8 @@ const MAX_FILE_SIZE_BYTES = 15 * 1024 * 1024; // 15 MB
 const RAW_CHUNK_SIZE_BYTES = 510 * 1024;
 const MAX_CHUNKS_PER_BATCH = 6;
 const STORAGE_ATTEMPT_TIMEOUT_MS = 5500;
+const IMAGE_OPTIMIZE_THRESHOLD_BYTES = 450 * 1024;
+const MAX_IMAGE_LONG_EDGE = 1920;
 
 let storageFallbackPreferred = false;
 
@@ -72,6 +74,224 @@ function uint8ToBase64(bytes: Uint8Array): string {
     parts.push(String.fromCharCode(...chunk));
   }
   return btoa(parts.join(''));
+}
+
+async function readImageDimensionsFromHeader(
+  file: File,
+): Promise<{ width: number; height: number } | null> {
+  try {
+    const headerBuf = await file.slice(0, 65536).arrayBuffer();
+    const bytes = new Uint8Array(headerBuf);
+    const view = new DataView(headerBuf);
+
+    // PNG IHDR
+    if (
+      bytes.length >= 24 &&
+      bytes[0] === 0x89 &&
+      bytes[1] === 0x50 &&
+      bytes[2] === 0x4e &&
+      bytes[3] === 0x47
+    ) {
+      const width = view.getUint32(16);
+      const height = view.getUint32(20);
+      if (width > 0 && height > 0) return { width, height };
+    }
+
+    // JPEG SOF markers
+    if (bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+      let offset = 2;
+      while (offset + 9 < bytes.length) {
+        if (bytes[offset] !== 0xff) {
+          offset += 1;
+          continue;
+        }
+        const marker = bytes[offset + 1];
+        if (marker === 0xd8 || marker === 0xd9 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+          offset += 2;
+          continue;
+        }
+        if (offset + 4 >= bytes.length) break;
+        const segLen = view.getUint16(offset + 2);
+        if (
+          (marker >= 0xc0 && marker <= 0xc3) ||
+          (marker >= 0xc5 && marker <= 0xc7) ||
+          (marker >= 0xc9 && marker <= 0xcb) ||
+          (marker >= 0xcd && marker <= 0xcf)
+        ) {
+          if (offset + 9 <= bytes.length) {
+            const height = view.getUint16(offset + 5);
+            const width = view.getUint16(offset + 7);
+            if (width > 0 && height > 0) return { width, height };
+          }
+          break;
+        }
+        if (segLen < 2) break;
+        offset += 2 + segLen;
+      }
+    }
+
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function canvasHasTransparency(ctx: CanvasRenderingContext2D, width: number, height: number): boolean {
+  try {
+    const data = ctx.getImageData(0, 0, width, height).data;
+    // Muestreo rápido de canal alfa
+    const step = data.length > 1000000 ? 16 : 4;
+    for (let i = 3; i < data.length; i += step) {
+      if (data[i] < 252) return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function encodeCanvasToBlob(
+  canvas: HTMLCanvasElement,
+  mimeType: string,
+  quality?: number,
+): Promise<Blob | null> {
+  return new Promise((resolve) => {
+    try {
+      canvas.toBlob((blob) => resolve(blob), mimeType, quality);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function optimizeImageFileForLowMemory(
+  file: File,
+  normalizedMime: string,
+): Promise<{ file: File; contentType: string }> {
+  if (
+    typeof document === 'undefined' ||
+    normalizedMime === 'application/pdf' ||
+    file.size <= IMAGE_OPTIMIZE_THRESHOLD_BYTES
+  ) {
+    return { file, contentType: normalizedMime };
+  }
+
+  let bitmap: ImageBitmap | null = null;
+  let canvas: HTMLCanvasElement | null = null;
+
+  try {
+    const headerDims = await readImageDimensionsFromHeader(file);
+
+    if (typeof createImageBitmap === 'function') {
+      if (headerDims) {
+        const longSide = Math.max(headerDims.width, headerDims.height);
+        const resizeOpts: ImageBitmapOptions =
+          longSide > MAX_IMAGE_LONG_EDGE
+            ? headerDims.width >= headerDims.height
+              ? { resizeWidth: MAX_IMAGE_LONG_EDGE, resizeQuality: 'high' }
+              : { resizeHeight: MAX_IMAGE_LONG_EDGE, resizeQuality: 'high' }
+            : {};
+        try {
+          bitmap = await createImageBitmap(file, resizeOpts);
+        } catch {
+          bitmap = await createImageBitmap(file);
+        }
+      } else {
+        bitmap = await createImageBitmap(file);
+      }
+    }
+
+    let sourceWidth = bitmap?.width || 0;
+    let sourceHeight = bitmap?.height || 0;
+
+    if (!bitmap) {
+      const objectUrl = URL.createObjectURL(file);
+      try {
+        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+          const el = new Image();
+          el.onload = () => resolve(el);
+          el.onerror = () => reject(new Error('No se pudo decodificar la imagen.'));
+          el.src = objectUrl;
+        });
+        sourceWidth = img.naturalWidth || img.width || 1;
+        sourceHeight = img.naturalHeight || img.height || 1;
+        const scale = Math.min(1, MAX_IMAGE_LONG_EDGE / Math.max(sourceWidth, sourceHeight));
+        const outW = Math.max(1, Math.round(sourceWidth * scale));
+        const outH = Math.max(1, Math.round(sourceHeight * scale));
+        canvas = document.createElement('canvas');
+        canvas.width = outW;
+        canvas.height = outH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return { file, contentType: normalizedMime };
+        ctx.drawImage(img, 0, 0, outW, outH);
+      } finally {
+        URL.revokeObjectURL(objectUrl);
+      }
+    } else {
+      const scale = Math.min(1, MAX_IMAGE_LONG_EDGE / Math.max(sourceWidth, sourceHeight));
+      const outW = Math.max(1, Math.round(sourceWidth * scale));
+      const outH = Math.max(1, Math.round(sourceHeight * scale));
+      canvas = document.createElement('canvas');
+      canvas.width = outW;
+      canvas.height = outH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return { file, contentType: normalizedMime };
+      ctx.drawImage(bitmap, 0, 0, outW, outH);
+      bitmap.close();
+      bitmap = null;
+    }
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return { file, contentType: normalizedMime };
+
+    const checkAlpha = normalizedMime === 'image/png' || normalizedMime === 'image/webp';
+    const hasAlpha = checkAlpha ? canvasHasTransparency(ctx, canvas.width, canvas.height) : false;
+
+    const targetMime = hasAlpha
+      ? normalizedMime === 'image/webp'
+        ? 'image/webp'
+        : 'image/png'
+      : normalizedMime === 'image/webp'
+        ? 'image/webp'
+        : 'image/jpeg';
+
+    const blob = await encodeCanvasToBlob(
+      canvas,
+      targetMime,
+      targetMime === 'image/png' ? undefined : 0.85,
+    );
+
+    if (!blob || blob.size <= 0 || blob.size >= file.size) {
+      return { file, contentType: normalizedMime };
+    }
+
+    const ext =
+      targetMime === 'image/png'
+        ? '.png'
+        : targetMime === 'image/webp'
+          ? '.webp'
+          : '.jpg';
+    const baseName = (file.name || 'imagen').replace(/\.[^.]+$/, '') || 'imagen';
+    const optimizedFile = new File([blob], `${baseName}${ext}`, {
+      type: targetMime,
+      lastModified: Date.now(),
+    });
+    return { file: optimizedFile, contentType: targetMime };
+  } catch {
+    return { file, contentType: normalizedMime };
+  } finally {
+    if (bitmap) {
+      try {
+        bitmap.close();
+      } catch {
+        // ignore
+      }
+    }
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  }
 }
 
 export function extractPortalMediaId(rawUrl: string): string | null {
@@ -144,9 +364,8 @@ async function uploadViaFirestoreMediaFallback(
     );
   }
 
-  const rawBuffer = await file.arrayBuffer();
-  const rawBytes = new Uint8Array(rawBuffer);
-  if (rawBytes.byteLength <= 0 || rawBytes.byteLength > MAX_FILE_SIZE_BYTES) {
+  const totalSize = file.size;
+  if (totalSize <= 0 || totalSize > MAX_FILE_SIZE_BYTES) {
     throw new Error('El archivo debe pesar entre 1 byte y 15 MB.');
   }
 
@@ -154,15 +373,16 @@ async function uploadViaFirestoreMediaFallback(
   const { cleanFolder, isPublic, accessScope } = resolveAccessPolicy(folderPath);
   const safeDisplayFileName = sanitizeText(file.name || 'archivo', 160) || 'archivo';
 
-  if (rawBytes.byteLength <= RAW_CHUNK_SIZE_BYTES) {
-    const base64Data = uint8ToBase64(rawBytes);
+  if (totalSize <= RAW_CHUNK_SIZE_BYTES) {
+    const rawBuffer = await file.arrayBuffer();
+    const base64Data = uint8ToBase64(new Uint8Array(rawBuffer));
     try {
       await setDoc(doc(db, 'portalMedia', mediaId), {
         mediaId,
         folderPath: cleanFolder,
         fileName: safeDisplayFileName,
         contentType,
-        fileSize: rawBytes.byteLength,
+        fileSize: totalSize,
         chunkCount: 0,
         base64Data,
         isPublic,
@@ -174,7 +394,7 @@ async function uploadViaFirestoreMediaFallback(
       handleFirestoreError(err, OperationType.CREATE, `portalMedia/${mediaId}`);
     }
   } else {
-    const chunkCount = Math.ceil(rawBytes.byteLength / RAW_CHUNK_SIZE_BYTES);
+    const chunkCount = Math.ceil(totalSize / RAW_CHUNK_SIZE_BYTES);
     if (chunkCount > 40) {
       throw new Error('El archivo excede la capacidad máxima de almacenamiento segmentado (15 MB).');
     }
@@ -187,7 +407,7 @@ async function uploadViaFirestoreMediaFallback(
         folderPath: cleanFolder,
         fileName: safeDisplayFileName,
         contentType,
-        fileSize: rawBytes.byteLength,
+        fileSize: totalSize,
         chunkCount,
         base64Data: '',
         isPublic,
@@ -198,8 +418,9 @@ async function uploadViaFirestoreMediaFallback(
 
       for (let i = 0; i < firstEnd; i += 1) {
         const startByte = i * RAW_CHUNK_SIZE_BYTES;
-        const endByte = Math.min((i + 1) * RAW_CHUNK_SIZE_BYTES, rawBytes.byteLength);
-        const chunkBase64 = uint8ToBase64(rawBytes.subarray(startByte, endByte));
+        const endByte = Math.min((i + 1) * RAW_CHUNK_SIZE_BYTES, totalSize);
+        const sliceBuf = await file.slice(startByte, endByte).arrayBuffer();
+        const chunkBase64 = uint8ToBase64(new Uint8Array(sliceBuf));
         const chunkId = `${mediaId}_c${i}`;
         initialBatch.set(doc(db, 'portalMediaChunks', chunkId), {
           chunkId,
@@ -219,8 +440,9 @@ async function uploadViaFirestoreMediaFallback(
         const batch = writeBatch(db);
         for (let i = start; i < end; i += 1) {
           const startByte = i * RAW_CHUNK_SIZE_BYTES;
-          const endByte = Math.min((i + 1) * RAW_CHUNK_SIZE_BYTES, rawBytes.byteLength);
-          const chunkBase64 = uint8ToBase64(rawBytes.subarray(startByte, endByte));
+          const endByte = Math.min((i + 1) * RAW_CHUNK_SIZE_BYTES, totalSize);
+          const sliceBuf = await file.slice(startByte, endByte).arrayBuffer();
+          const chunkBase64 = uint8ToBase64(new Uint8Array(sliceBuf));
           const chunkId = `${mediaId}_c${i}`;
           batch.set(doc(db, 'portalMediaChunks', chunkId), {
             chunkId,
@@ -250,7 +472,7 @@ async function uploadViaFirestoreMediaFallback(
     downloadUrl: `${origin}/api/media/${mediaId}`,
     fileName: file.name,
     contentType,
-    size: rawBytes.byteLength,
+    size: totalSize,
   };
 }
 
@@ -299,16 +521,21 @@ export async function uploadProtectedFile(
   }
 
   const normalizedMime = normalizeMimeType(file);
-  const safeName = `${Date.now()}_${sanitizeFileName(file.name)}`;
+  const prepared = await optimizeImageFileForLowMemory(file, normalizedMime);
+  const effectiveFile = prepared.file;
+  const effectiveMime = prepared.contentType;
+
+  const safeName = `${Date.now()}_${sanitizeFileName(effectiveFile.name)}`;
   const storagePath = `${folderPath.replace(/\/+$/, '')}/${safeName}`;
 
   if (!storageFallbackPreferred) {
     try {
-      return await tryUploadToFirebaseStorage(storagePath, file, normalizedMime);
+      return await tryUploadToFirebaseStorage(storagePath, effectiveFile, effectiveMime);
     } catch {
       storageFallbackPreferred = true;
     }
   }
 
-  return uploadViaFirestoreMediaFallback(folderPath, file, normalizedMime);
+  return uploadViaFirestoreMediaFallback(folderPath, effectiveFile, effectiveMime);
 }
+

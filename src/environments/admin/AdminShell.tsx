@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { Suspense, lazy, useEffect, useState } from 'react';
 import {
   ArrowLeft,
   BookOpenCheck,
@@ -39,18 +39,56 @@ import {
 } from '../../lib/firebase/services/adminService';
 import type { AdminModuleId } from '../../types/navigation';
 import type { AdminModuleKey } from '../../types/portal';
-import { AdminDashboardModule } from './modules/AdminDashboardModule';
-import { ApplicationsModule } from './modules/ApplicationsModule';
-import { AuthoritiesModule } from './modules/AuthoritiesModule';
-import { CallsModule } from './modules/CallsModule';
-import { CentroFirmasSellosModule } from './modules/CentroFirmasSellosModule';
-import { CommunicationsModule } from './modules/CommunicationsModule';
-import { DocumentsModule } from './modules/DocumentsModule';
-import { LawsModule } from './modules/LawsModule';
-import { NewspaperModule } from './modules/NewspaperModule';
-import { RegistryModule } from './modules/RegistryModule';
-import { SettingsModule } from './modules/SettingsModule';
-import { StatusesModule } from './modules/StatusesModule';
+const AdminDashboardModule = lazy(() =>
+  import('./modules/AdminDashboardModule').then((m) => ({
+    default: m.AdminDashboardModule,
+  })),
+);
+const ApplicationsModule = lazy(() =>
+  import('./modules/ApplicationsModule').then((m) => ({
+    default: m.ApplicationsModule,
+  })),
+);
+const AuthoritiesModule = lazy(() =>
+  import('./modules/AuthoritiesModule').then((m) => ({
+    default: m.AuthoritiesModule,
+  })),
+);
+const CallsModule = lazy(() =>
+  import('./modules/CallsModule').then((m) => ({ default: m.CallsModule })),
+);
+const CentroFirmasSellosModule = lazy(() =>
+  import('./modules/CentroFirmasSellosModule').then((m) => ({
+    default: m.CentroFirmasSellosModule,
+  })),
+);
+const CommunicationsModule = lazy(() =>
+  import('./modules/CommunicationsModule').then((m) => ({
+    default: m.CommunicationsModule,
+  })),
+);
+const DocumentsModule = lazy(() =>
+  import('./modules/DocumentsModule').then((m) => ({
+    default: m.DocumentsModule,
+  })),
+);
+const LawsModule = lazy(() =>
+  import('./modules/LawsModule').then((m) => ({ default: m.LawsModule })),
+);
+const NewspaperModule = lazy(() =>
+  import('./modules/NewspaperModule').then((m) => ({
+    default: m.NewspaperModule,
+  })),
+);
+const RegistryModule = lazy(() =>
+  import('./modules/RegistryModule').then((m) => ({ default: m.RegistryModule })),
+);
+const SettingsModule = lazy(() =>
+  import('./modules/SettingsModule').then((m) => ({ default: m.SettingsModule })),
+);
+const StatusesModule = lazy(() =>
+  import('./modules/StatusesModule').then((m) => ({ default: m.StatusesModule })),
+);
 
 interface AdminShellProps {
   moduleId: AdminModuleId;
@@ -1016,7 +1054,7 @@ export function AdminShell({ moduleId, coatOfArmsUrl, onNavigate }: AdminShellPr
                 </p>
               </div>
             ) : (
-              <>
+              <Suspense fallback={<LoadingState message="Cargando módulo administrativo..." />}>
                 {moduleId === 'panel' && (
                   <AdminDashboardModule onNavigate={onNavigate} />
                 )}
@@ -1031,7 +1069,7 @@ export function AdminShell({ moduleId, coatOfArmsUrl, onNavigate }: AdminShellPr
                 {moduleId === 'registro' && <RegistryModule />}
                 {moduleId === 'estados-institucionales' && <StatusesModule />}
                 {moduleId === 'configuracion' && isRootAdmin && <SettingsModule />}
-              </>
+              </Suspense>
             )}
           </section>
         </main>

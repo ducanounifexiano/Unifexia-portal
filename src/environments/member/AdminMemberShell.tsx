@@ -751,12 +751,14 @@ export function AdminMemberShell({ sectionId, onNavigate }: AdminMemberShellProp
                                 <span>{uploadingDocFile ? 'Subiendo...' : 'Subir'}</span>
                                 <input
                                   type="file"
-                                  accept=".pdf,image/png,image/jpeg"
+                                  accept=".pdf,image/*"
                                   className="sr-only"
                                   disabled={uploadingDocFile}
-                                  onChange={(e) =>
-                                    void handleUploadDocPdf(e.target.files?.[0] ?? null)
-                                  }
+                                  onChange={(e) => {
+                                    const file = e.target.files?.[0] ?? null;
+                                    e.currentTarget.value = '';
+                                    void handleUploadDocPdf(file);
+                                  }}
                                 />
                               </label>
                             </div>

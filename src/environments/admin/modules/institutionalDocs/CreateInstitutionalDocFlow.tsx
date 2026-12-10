@@ -522,7 +522,11 @@ export function CreateInstitutionalDocFlow({
                       type="file"
                       accept=".pdf,application/pdf"
                       className="sr-only"
-                      onChange={(e) => void handleSelectPdfFile(e.target.files?.[0] ?? null)}
+                      onChange={(e) => {
+                        const file = e.target.files?.[0] ?? null;
+                        e.currentTarget.value = '';
+                        void handleSelectPdfFile(file);
+                      }}
                     />
                   </label>
                 </div>

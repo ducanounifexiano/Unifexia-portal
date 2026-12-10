@@ -1,11 +1,19 @@
-import { useCallback, useEffect, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { ErrorBoundary } from './components/layout/ErrorBoundary';
 import { MobileDrawer } from './components/layout/MobileDrawer';
 import { PortalFooter } from './components/layout/PortalFooter';
 import { PortalHeader } from './components/layout/PortalHeader';
-import { AdminShell } from './environments/admin/AdminShell';
-import { MemberShell } from './environments/member/MemberShell';
-import { PublicShell } from './environments/public/PublicShell';
+import { LoadingState } from './components/ui/LoadingState';
+
+const AdminShell = lazy(() =>
+  import('./environments/admin/AdminShell').then((m) => ({ default: m.AdminShell })),
+);
+const MemberShell = lazy(() =>
+  import('./environments/member/MemberShell').then((m) => ({ default: m.MemberShell })),
+);
+const PublicShell = lazy(() =>
+  import('./environments/public/PublicShell').then((m) => ({ default: m.PublicShell })),
+);
 import { I18nProvider, useI18n } from './i18n';
 import { FirebaseProvider, useFirebase } from './lib/firebase/FirebaseProvider';
 import { fetchPublicPortalConfig } from './lib/firebase/services/portalService';
@@ -90,11 +98,13 @@ function PortalApplication() {
 
   if (route.environment === 'admin') {
     return (
-      <AdminShell
-        moduleId={route.sectionId as AdminModuleId}
-        coatOfArmsUrl={coatOfArmsUrl}
-        onNavigate={navigate}
-      />
+      <Suspense fallback={<LoadingState message="Cargando entorno administrativo..." />}>
+        <AdminShell
+          moduleId={route.sectionId as AdminModuleId}
+          coatOfArmsUrl={coatOfArmsUrl}
+          onNavigate={navigate}
+        />
+      </Suspense>
     );
   }
 
@@ -118,21 +128,23 @@ function PortalApplication() {
       />
 
       <main className="flex-1 min-w-0 w-full">
-        {route.environment === 'public' && (
-          <PublicShell
-            sectionId={route.sectionId as PublicSectionId}
-            queryParams={queryParams}
-            onNavigate={navigate}
-          />
-        )}
+        <Suspense fallback={<LoadingState message="Cargando vista institucional..." />}>
+          {route.environment === 'public' && (
+            <PublicShell
+              sectionId={route.sectionId as PublicSectionId}
+              queryParams={queryParams}
+              onNavigate={navigate}
+            />
+          )}
 
-        {route.environment === 'member' && (
-          <MemberShell
-            sectionId={route.sectionId as MemberSectionId}
-            queryParams={queryParams}
-            onNavigate={navigate}
-          />
-        )}
+          {route.environment === 'member' && (
+            <MemberShell
+              sectionId={route.sectionId as MemberSectionId}
+              queryParams={queryParams}
+              onNavigate={navigate}
+            />
+          )}
+        </Suspense>
       </main>
 
       <PortalFooter

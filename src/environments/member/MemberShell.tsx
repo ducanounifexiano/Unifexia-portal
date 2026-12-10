@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { Lock, LogIn, LogOut, MailCheck } from 'lucide-react';
 import { LoadingState } from '../../components/ui/LoadingState';
 import { useI18n } from '../../i18n';
@@ -33,11 +33,29 @@ import type {
   OfficialCommunicationRecord,
   StatusAssignmentRecord,
 } from '../../types/portal';
-import { AdminMemberShell } from './AdminMemberShell';
-import { MemberDashboardSection } from './sections/MemberDashboardSection';
-import { MyApplicationsSection } from './sections/MyApplicationsSection';
-import { MyDocumentsSection } from './sections/MyDocumentsSection';
-import { ProfileSection } from './sections/ProfileSection';
+const AdminMemberShell = lazy(() =>
+  import('./AdminMemberShell').then((m) => ({ default: m.AdminMemberShell })),
+);
+const MemberDashboardSection = lazy(() =>
+  import('./sections/MemberDashboardSection').then((m) => ({
+    default: m.MemberDashboardSection,
+  })),
+);
+const MyApplicationsSection = lazy(() =>
+  import('./sections/MyApplicationsSection').then((m) => ({
+    default: m.MyApplicationsSection,
+  })),
+);
+const MyDocumentsSection = lazy(() =>
+  import('./sections/MyDocumentsSection').then((m) => ({
+    default: m.MyDocumentsSection,
+  })),
+);
+const ProfileSection = lazy(() =>
+  import('./sections/ProfileSection').then((m) => ({
+    default: m.ProfileSection,
+  })),
+);
 
 interface MemberShellProps {
   sectionId: MemberSectionId;
@@ -253,7 +271,11 @@ export function MemberShell({ sectionId, queryParams, onNavigate }: MemberShellP
 
   // Las cuentas administrativas activas acceden al Mi Espacio institucional especial (nunca al ciudadano)
   if (isAuthReady && isAdminCheckComplete && user && isAnyAdmin && backendAdminVerified) {
-    return <AdminMemberShell sectionId={sectionId} onNavigate={onNavigate} />;
+    return (
+      <Suspense fallback={<LoadingState message="Cargando espacio administrativo..." />}>
+        <AdminMemberShell sectionId={sectionId} onNavigate={onNavigate} />
+      </Suspense>
+    );
   }
 
   const handleEmailAuth = async (e: React.FormEvent) => {
@@ -513,7 +535,7 @@ export function MemberShell({ sectionId, queryParams, onNavigate }: MemberShellP
             {loadingData ? (
               <LoadingState message="Cargando información de Mi Espacio..." />
             ) : (
-              <>
+              <Suspense fallback={<LoadingState message="Cargando sección..." />}>
                 {sectionId === 'panel-personal' && (
                   <MemberDashboardSection
                     accountRecord={accountRecord}
@@ -579,7 +601,7 @@ export function MemberShell({ sectionId, queryParams, onNavigate }: MemberShellP
                     onNavigate={onNavigate}
                   />
                 )}
-              </>
+              </Suspense>
             )}
           </div>
         </div>

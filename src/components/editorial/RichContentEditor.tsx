@@ -455,12 +455,14 @@ export function RichContentEditor({
                         </span>
                         <input
                           type="file"
-                          accept="image/png,image/jpeg,image/webp"
+                          accept="image/*"
                           disabled={disabled || uploadingBlockId === block.id}
                           className="sr-only"
-                          onChange={(e) =>
-                            void handleUploadImageForBlock(block.id, e.target.files?.[0] ?? null)
-                          }
+                          onChange={(e) => {
+                            const file = e.target.files?.[0] ?? null;
+                            e.currentTarget.value = '';
+                            void handleUploadImageForBlock(block.id, file);
+                          }}
                         />
                       </label>
                     )}

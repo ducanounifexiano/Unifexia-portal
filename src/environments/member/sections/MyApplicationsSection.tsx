@@ -184,6 +184,7 @@ export function MyApplicationsSection({
 
   const handleUploadAttachment = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.currentTarget.value = '';
     if (!file) return;
     setUploadingFile(true);
     setFeedback(null);
@@ -201,7 +202,6 @@ export function MyApplicationsSection({
       });
     } finally {
       setUploadingFile(false);
-      e.target.value = '';
     }
   };
 
@@ -546,7 +546,7 @@ export function MyApplicationsSection({
               <span>{uploadingFile ? 'Subiendo archivo...' : 'Subir PDF / Imagen'}</span>
               <input
                 type="file"
-                accept=".pdf,.png,.jpg,.jpeg,.webp"
+                accept=".pdf,image/*"
                 disabled={uploadingFile || attachmentUrls.length >= 5}
                 onChange={(e) => void handleUploadAttachment(e)}
                 className="sr-only"

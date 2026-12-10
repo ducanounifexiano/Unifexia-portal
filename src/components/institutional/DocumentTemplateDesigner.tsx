@@ -920,15 +920,14 @@ export function DocumentTemplateDesigner({
                       <span>{uploadingAsset ? 'Subiendo...' : 'Subir fondo'}</span>
                       <input
                         type="file"
-                        accept="image/png,image/jpeg,image/webp"
+                        accept="image/*"
                         disabled={uploadingAsset}
                         className="sr-only"
-                        onChange={(e) =>
-                          void handleUploadTemplateImage(
-                            'page_background',
-                            e.target.files?.[0] ?? null,
-                          )
-                        }
+                        onChange={(e) => {
+                          const file = e.target.files?.[0] ?? null;
+                          e.currentTarget.value = '';
+                          void handleUploadTemplateImage('page_background', file);
+                        }}
                       />
                     </label>
                   )}
@@ -1427,15 +1426,14 @@ export function DocumentTemplateDesigner({
                             <span>Subir imagen</span>
                             <input
                               type="file"
-                              accept="image/png,image/jpeg,image/webp"
+                              accept="image/*"
                               disabled={uploadingAsset}
                               className="sr-only"
-                              onChange={(e) =>
-                                void handleUploadTemplateImage(
-                                  'element_image',
-                                  e.target.files?.[0] ?? null,
-                                )
-                              }
+                              onChange={(e) => {
+                                const file = e.target.files?.[0] ?? null;
+                                e.currentTarget.value = '';
+                                void handleUploadTemplateImage('element_image', file);
+                              }}
                             />
                           </label>
                         </div>

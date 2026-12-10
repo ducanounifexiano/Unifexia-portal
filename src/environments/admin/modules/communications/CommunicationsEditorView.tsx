@@ -965,12 +965,14 @@ export function CommunicationsEditorView({
                   <span>{uploadingAsset ? 'Subiendo...' : 'Subir membrete oficial'}</span>
                   <input
                     type="file"
-                    accept="image/png,image/jpeg,image/webp"
+                    accept="image/*"
                     disabled={!canEdit || uploadingAsset}
                     className="sr-only"
-                    onChange={(e) =>
-                      void handleUploadLetterhead(e.target.files?.[0] ?? null)
-                    }
+                    onChange={(e) => {
+                      const file = e.target.files?.[0] ?? null;
+                      e.currentTarget.value = '';
+                      void handleUploadLetterhead(file);
+                    }}
                   />
                 </label>
               </div>
@@ -1043,12 +1045,14 @@ export function CommunicationsEditorView({
                     <span>Subir archivo</span>
                     <input
                       type="file"
-                      accept=".pdf,application/pdf,image/png,image/jpeg,image/webp"
+                      accept=".pdf,image/*"
                       disabled={!canEdit || uploadingAsset}
                       className="sr-only"
-                      onChange={(e) =>
-                        void handleUploadAttachment(e.target.files?.[0] ?? null)
-                      }
+                      onChange={(e) => {
+                        const file = e.target.files?.[0] ?? null;
+                        e.currentTarget.value = '';
+                        void handleUploadAttachment(file);
+                      }}
                     />
                   </label>
                 </div>

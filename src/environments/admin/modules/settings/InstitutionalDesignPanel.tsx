@@ -443,12 +443,14 @@ export function InstitutionalDesignPanel({
                   </span>
                   <input
                     type="file"
-                    accept="image/png,image/jpeg,image/webp"
+                    accept="image/*"
                     className="sr-only"
                     disabled={uploadingTarget !== null}
-                    onChange={(e) =>
-                      void handleUploadImageOrPdf(e.target.files?.[0] ?? null, 'crest')
-                    }
+                    onChange={(e) => {
+                      const file = e.target.files?.[0] ?? null;
+                      e.currentTarget.value = '';
+                      void handleUploadImageOrPdf(file, 'crest');
+                    }}
                   />
                 </label>
               </div>
@@ -488,12 +490,14 @@ export function InstitutionalDesignPanel({
                   </span>
                   <input
                     type="file"
-                    accept="image/png,image/jpeg,image/webp"
+                    accept="image/*"
                     className="sr-only"
                     disabled={uploadingTarget !== null}
-                    onChange={(e) =>
-                      void handleUploadImageOrPdf(e.target.files?.[0] ?? null, 'logo')
-                    }
+                    onChange={(e) => {
+                      const file = e.target.files?.[0] ?? null;
+                      e.currentTarget.value = '';
+                      void handleUploadImageOrPdf(file, 'logo');
+                    }}
                   />
                 </label>
               </div>
@@ -531,12 +535,14 @@ export function InstitutionalDesignPanel({
                   </span>
                   <input
                     type="file"
-                    accept="image/png,image/jpeg,image/webp"
+                    accept="image/*"
                     className="sr-only"
                     disabled={uploadingTarget !== null}
-                    onChange={(e) =>
-                      void handleUploadImageOrPdf(e.target.files?.[0] ?? null, 'flag')
-                    }
+                    onChange={(e) => {
+                      const file = e.target.files?.[0] ?? null;
+                      e.currentTarget.value = '';
+                      void handleUploadImageOrPdf(file, 'flag');
+                    }}
                   />
                 </label>
               </div>
@@ -589,15 +595,14 @@ export function InstitutionalDesignPanel({
                     <span>Subir</span>
                     <input
                       type="file"
-                      accept="image/png,image/jpeg,image/webp"
+                      accept="image/*"
                       className="sr-only"
                       disabled={uploadingTarget !== null}
-                      onChange={(e) =>
-                        void handleUploadImageOrPdf(
-                          e.target.files?.[0] ?? null,
-                          'shared_asset',
-                        )
-                      }
+                      onChange={(e) => {
+                        const file = e.target.files?.[0] ?? null;
+                        e.currentTarget.value = '';
+                        void handleUploadImageOrPdf(file, 'shared_asset');
+                      }}
                     />
                   </label>
                   <button
@@ -770,15 +775,14 @@ export function InstitutionalDesignPanel({
                     <span>PDF</span>
                     <input
                       type="file"
-                      accept=".pdf"
+                      accept=".pdf,application/pdf"
                       className="sr-only"
                       disabled={uploadingTarget !== null}
-                      onChange={(e) =>
-                        void handleUploadImageOrPdf(
-                          e.target.files?.[0] ?? null,
-                          'constitution',
-                        )
-                      }
+                      onChange={(e) => {
+                        const file = e.target.files?.[0] ?? null;
+                        e.currentTarget.value = '';
+                        void handleUploadImageOrPdf(file, 'constitution');
+                      }}
                     />
                   </label>
                 </div>

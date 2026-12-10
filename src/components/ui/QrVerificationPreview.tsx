@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react';
-import QRCode from 'qrcode';
 
 interface QrVerificationPreviewProps {
   folio: string;
@@ -17,11 +16,14 @@ export function QrVerificationPreview({
 
   useEffect(() => {
     let active = true;
-    QRCode.toDataURL(fullUrl, {
-      width: 140,
-      margin: 1,
-      color: { dark: '#1a1816', light: '#ffffff' },
-    })
+    void import('qrcode')
+      .then(({ default: QRCode }) =>
+        QRCode.toDataURL(fullUrl, {
+          width: 140,
+          margin: 1,
+          color: { dark: '#1a1816', light: '#ffffff' },
+        }),
+      )
       .then((url) => {
         if (active) setDataUrl(url);
       })

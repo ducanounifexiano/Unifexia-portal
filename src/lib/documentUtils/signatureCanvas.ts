@@ -162,7 +162,63 @@ export function loadImageElement(src: string): Promise<HTMLImageElement> {
   });
 }
 
-export function readFileAsDataUrl(file: File): Promise<string> {
+export function isSupportedImageFile(file: File): boolean {
+  const mime = (file.type || '').trim().toLowerCase();
+  if (
+    mime === 'image/png' ||
+    mime === 'image/jpeg' ||
+    mime === 'image/jpg' ||
+    mime === 'image/webp'
+  ) {
+    return true;
+  }
+  const lowerName = (file.name || '').trim().toLowerCase();
+  return (
+    lowerName.endsWith('.png') ||
+    lowerName.endsWith('.jpg') ||
+    lowerName.endsWith('.jpeg') ||
+    lowerName.endsWith('.webp')
+  );
+}
+
+export async function readFileAsDataUrl(file: File, maxDimension = 1280): Promise<string> {
+  if (typeof document !== 'undefined') {
+    let bitmap: ImageBitmap | null = null;
+    let canvas: HTMLCanvasElement | null = null;
+    try {
+      if (typeof createImageBitmap === 'function') {
+        bitmap = await createImageBitmap(file);
+        const scale = Math.min(1, maxDimension / Math.max(bitmap.width, bitmap.height));
+        const outW = Math.max(1, Math.round(bitmap.width * scale));
+        const outH = Math.max(1, Math.round(bitmap.height * scale));
+        canvas = document.createElement('canvas');
+        canvas.width = outW;
+        canvas.height = outH;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(bitmap, 0, 0, outW, outH);
+          bitmap.close();
+          bitmap = null;
+          return canvas.toDataURL('image/png');
+        }
+      }
+    } catch {
+      // fallback FileReader si el navegador no soporta createImageBitmap para este archivo
+    } finally {
+      if (bitmap) {
+        try {
+          bitmap.close();
+        } catch {
+          // ignore
+        }
+      }
+      if (canvas) {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+    }
+  }
+
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {

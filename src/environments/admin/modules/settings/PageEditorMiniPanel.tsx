@@ -550,10 +550,14 @@ export function PageEditorMiniPanel({
                       <Upload className="h-3.5 w-3.5" aria-hidden="true" />
                       <input
                         type="file"
-                        accept="image/png,image/jpeg,image/webp"
+                        accept="image/*"
                         className="sr-only"
                         disabled={uploadingCover}
-                        onChange={(e) => void handleUploadCover(e.target.files?.[0] ?? null)}
+                        onChange={(e) => {
+                          const file = e.target.files?.[0] ?? null;
+                          e.currentTarget.value = '';
+                          void handleUploadCover(file);
+                        }}
                       />
                     </label>
                   </div>
@@ -847,12 +851,14 @@ export function PageEditorMiniPanel({
                         <span>{uploadingSectionImg ? '...' : 'Subir'}</span>
                         <input
                           type="file"
-                          accept="image/png,image/jpeg,image/webp"
+                          accept="image/*"
                           className="sr-only"
                           disabled={uploadingSectionImg}
-                          onChange={(e) =>
-                            void handleUploadSectionImage(e.target.files?.[0] ?? null)
-                          }
+                          onChange={(e) => {
+                            const file = e.target.files?.[0] ?? null;
+                            e.currentTarget.value = '';
+                            void handleUploadSectionImage(file);
+                          }}
                         />
                       </label>
                     </div>

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import type { PublicDownloadableDisplayItem } from '../../components/institutional/PublicDownloadableDocsList';
 import { LoadingState } from '../../components/ui/LoadingState';
 import { useFirebase } from '../../lib/firebase/FirebaseProvider';
@@ -43,17 +43,57 @@ import type {
   PortalPageConfigRecord,
   PublicDirectoryEntry,
 } from '../../types/portal';
-import { CitizenshipSection } from './sections/CitizenshipSection';
-import { ClergySection } from './sections/ClergySection';
-import { DucanesForcesSection } from './sections/DucanesForcesSection';
-import { GovernmentSection } from './sections/GovernmentSection';
-import { HomeSection } from './sections/HomeSection';
-import { InstitutionalInfoSection } from './sections/InstitutionalInfoSection';
-import { LawsDecreesSection } from './sections/LawsDecreesSection';
-import { NewspaperSection } from './sections/NewspaperSection';
-import { NobilitySection } from './sections/NobilitySection';
-import { PoliticalCallsSection } from './sections/PoliticalCallsSection';
-import { VerificationSection } from './sections/VerificationSection';
+const CitizenshipSection = lazy(() =>
+  import('./sections/CitizenshipSection').then((m) => ({
+    default: m.CitizenshipSection,
+  })),
+);
+const ClergySection = lazy(() =>
+  import('./sections/ClergySection').then((m) => ({ default: m.ClergySection })),
+);
+const DucanesForcesSection = lazy(() =>
+  import('./sections/DucanesForcesSection').then((m) => ({
+    default: m.DucanesForcesSection,
+  })),
+);
+const GovernmentSection = lazy(() =>
+  import('./sections/GovernmentSection').then((m) => ({
+    default: m.GovernmentSection,
+  })),
+);
+const HomeSection = lazy(() =>
+  import('./sections/HomeSection').then((m) => ({ default: m.HomeSection })),
+);
+const InstitutionalInfoSection = lazy(() =>
+  import('./sections/InstitutionalInfoSection').then((m) => ({
+    default: m.InstitutionalInfoSection,
+  })),
+);
+const LawsDecreesSection = lazy(() =>
+  import('./sections/LawsDecreesSection').then((m) => ({
+    default: m.LawsDecreesSection,
+  })),
+);
+const NewspaperSection = lazy(() =>
+  import('./sections/NewspaperSection').then((m) => ({
+    default: m.NewspaperSection,
+  })),
+);
+const NobilitySection = lazy(() =>
+  import('./sections/NobilitySection').then((m) => ({
+    default: m.NobilitySection,
+  })),
+);
+const PoliticalCallsSection = lazy(() =>
+  import('./sections/PoliticalCallsSection').then((m) => ({
+    default: m.PoliticalCallsSection,
+  })),
+);
+const VerificationSection = lazy(() =>
+  import('./sections/VerificationSection').then((m) => ({
+    default: m.VerificationSection,
+  })),
+);
 
 interface PublicShellProps {
   sectionId: PublicSectionId;
@@ -209,7 +249,7 @@ export function PublicShell({ sectionId, queryParams, onNavigate }: PublicShellP
       {isLoading ? (
         <LoadingState />
       ) : (
-        <>
+        <Suspense fallback={<LoadingState />}>
           {sectionId === 'inicio' && (
             <HomeSection
               portalConfig={portalConfig}
@@ -353,7 +393,7 @@ export function PublicShell({ sectionId, queryParams, onNavigate }: PublicShellP
               onNavigate={onNavigate}
             />
           )}
-        </>
+        </Suspense>
       )}
     </div>
   );
