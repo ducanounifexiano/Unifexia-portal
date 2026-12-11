@@ -14,6 +14,7 @@ import {
   Search,
   Settings,
   Trash2,
+  X,
 } from 'lucide-react';
 import { ConfirmDialog } from '../../../components/ui/ConfirmDialog';
 import { EmptyState } from '../../../components/ui/EmptyState';
@@ -43,6 +44,12 @@ import {
   validateServiceDeletionOnServer,
 } from '../../../lib/firebase/services/documentationService';
 import {
+  computePendingLegacyServiceKeys,
+  filterUndismissedLegacyServiceKeys,
+} from '../../../lib/documentUtils/legacyConsolidationState';
+import {
+  dismissPendingLegacyServiceConsolidation,
+  fetchDismissedLegacyServiceKeys,
   migrateLegacyServicesToNewModules,
   type MigrationExecutionReport,
 } from '../../../lib/firebase/services/migrationService';
@@ -86,8 +93,9 @@ export function DocumentsModule() {
   const [seals, setSeals] = useState<InstitutionalSealRecord[]>([]);
   const [admins, setAdmins] = useState<AdminRegistryRecord[]>([]);
   const [users, setUsers] = useState<UserAccountRecord[]>([]);
-  const [pendingLegacyCount, setPendingLegacyCount] = useState(0);
+  const [pendingLegacyKeys, setPendingLegacyKeys] = useState<string[]>([]);
   const [migrating, setMigrating] = useState(false);
+  const [dismissingMigration, setDismissingMigration] = useState(false);
   const [migrationReport, setMigrationReport] = useState<MigrationExecutionReport | null>(
     null,
   );
@@ -123,6 +131,7 @@ export function DocumentsModule() {
         legacyList,
         adminList,
         userList,
+        dismissedKeys,
       ] = await Promise.all([
         fetchAllDocumentServices(),
         fetchAllDocuments(),
@@ -132,6 +141,7 @@ export function DocumentsModule() {
         fetchAllInstitutionalServices().catch(() => []),
         fetchAllAdmins().catch(() => [] as AdminRegistryRecord[]),
         fetchAllUsers().catch(() => [] as UserAccountRecord[]),
+        fetchDismissedLegacyServiceKeys().catch(() => new Set<string>()),
       ]);
 
       setServices(svcList);
@@ -142,18 +152,9 @@ export function DocumentsModule() {
       setAdmins(adminList);
       setUsers(userList);
 
-      const migratedDocLegacy = new Set(
-        svcList.map((s) => s.migratedFromLegacyServiceId).filter(Boolean),
-      );
-      const pendingDoc = legacyList.filter(
-        (l) =>
-          (l.applicationType === 'documentation' ||
-            l.serviceId === 'svc_citizen_credential' ||
-            l.serviceId === 'svc_official_certificate') &&
-          !migratedDocLegacy.has(l.serviceId),
-      );
-      setPendingLegacyCount(
-        pendingDoc.length + (svcList.length === 0 ? 1 : 0),
+      const allPendingKeys = computePendingLegacyServiceKeys(legacyList, svcList);
+      setPendingLegacyKeys(
+        filterUndismissedLegacyServiceKeys(allPendingKeys, dismissedKeys),
       );
 
       if (selectedServiceForConfig) {
@@ -190,16 +191,45 @@ export function DocumentsModule() {
       setMigrationReport(rep);
       setFeedback({
         type: 'ok',
-        text: `Migración completada sin pérdida de datos: ${rep.migratedToDocumentationCount} a Oficina Documental, ${rep.migratedToCallsCount} a Convocatorias y ${rep.seededIssuingActorsCount} emisores base en Centro de Firmas y Sellos.`,
+        text: `Consolidación completada sin pérdida de datos: ${rep.migratedToDocumentationCount} a Oficina Documental, ${rep.migratedToCallsCount} a Convocatorias y ${rep.seededIssuingActorsCount} emisores base en Centro de Firmas y Sellos.`,
       });
       await loadAll();
     } catch (err) {
       setFeedback({
         type: 'err',
-        text: err instanceof Error ? err.message : 'Error en migración de servicios.',
+        text: err instanceof Error ? err.message : 'Error en consolidación de servicios.',
       });
     } finally {
       setMigrating(false);
+    }
+  };
+
+  const handleDismissMigration = async () => {
+    if (!user?.email || pendingLegacyKeys.length === 0) return;
+    setDismissingMigration(true);
+    setFeedback(null);
+    try {
+      await dismissPendingLegacyServiceConsolidation({
+        actorUid: user.uid,
+        actorEmail: user.email,
+        operatorName,
+        dismissedKeys: pendingLegacyKeys,
+      });
+      setPendingLegacyKeys([]);
+      setFeedback({
+        type: 'ok',
+        text: 'Aviso ocultado: se respetó la eliminación voluntaria y no se recrearon los servicios.',
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'No fue posible registrar la omisión de consolidación.',
+      });
+    } finally {
+      setDismissingMigration(false);
     }
   };
 
@@ -443,23 +473,41 @@ export function DocumentsModule() {
         </div>
       </div>
 
-      {/* Aviso idempotente de migración si hay registros heredados sin migrar */}
-      {pendingLegacyCount > 0 && canManageServices && (
-        <div className="bg-amber-50 border border-amber-300 rounded-sm p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="text-xs text-amber-950">
-            <strong>Reorganización desde antiguo módulo Servicios:</strong> Existen
-            servicios heredados pendientes de consolidar hacia Oficina Documental,
-            Convocatorias y Centro de Firmas y Sellos sin pérdida de datos históricos.
+      {/* Aviso idempotente de consolidación cuando falta un servicio heredado o el catálogo está vacío */}
+      {pendingLegacyKeys.length > 0 && canManageServices && (
+        <div className="bg-amber-50 border border-amber-300 rounded-sm p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="text-xs text-amber-950 space-y-1">
+            <div>
+              <strong>Reorganización desde antiguo módulo Servicios:</strong> Existen
+              servicios heredados pendientes de consolidar hacia Oficina Documental,
+              Convocatorias y Centro de Firmas y Sellos sin pérdida de datos históricos.
+            </div>
+            <div className="text-[11px] text-amber-900">
+              Si eliminó un servicio de forma involuntaria, elija <strong>Consolidar</strong>{' '}
+              para restaurarlo; si lo eliminó de manera voluntaria, elija{' '}
+              <strong>No consolidar</strong> para ocultar este mensaje.
+            </div>
           </div>
-          <button
-            type="button"
-            onClick={handleRunMigration}
-            disabled={migrating}
-            className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-amber-900 text-white rounded-sm hover:bg-amber-950 shrink-0 cursor-pointer disabled:opacity-60"
-          >
-            <ArrowRight className="w-3.5 h-3.5" />
-            {migrating ? 'Migrando...' : 'Ejecutar consolidación segura'}
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleRunMigration}
+              disabled={migrating || dismissingMigration}
+              className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-amber-900 text-white rounded-sm hover:bg-amber-950 cursor-pointer disabled:opacity-60"
+            >
+              <ArrowRight className="w-3.5 h-3.5" />
+              {migrating ? 'Consolidando...' : 'Consolidar'}
+            </button>
+            <button
+              type="button"
+              onClick={handleDismissMigration}
+              disabled={migrating || dismissingMigration}
+              className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold border border-amber-400 bg-white text-amber-950 rounded-sm hover:bg-amber-100 cursor-pointer disabled:opacity-60"
+            >
+              <X className="w-3.5 h-3.5" />
+              {dismissingMigration ? 'Ocultando...' : 'No consolidar'}
+            </button>
+          </div>
         </div>
       )}
 

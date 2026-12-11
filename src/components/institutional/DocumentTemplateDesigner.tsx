@@ -168,6 +168,15 @@ export function DocumentTemplateDesigner({
   const [showVersionHistory, setShowVersionHistory] = useState(false);
   const [nudgeStep, setNudgeStep] = useState<NudgePrecisionStep>(0.5);
   const [showAdvancedPositioning, setShowAdvancedPositioning] = useState(false);
+  const [focusedCoordField, setFocusedCoordField] = useState<
+    'x' | 'y' | 'width' | 'height' | null
+  >(null);
+  const [coordDrafts, setCoordDrafts] = useState({
+    x: '0',
+    y: '0',
+    width: '20',
+    height: '10',
+  });
   const [variableClickTarget, setVariableClickTarget] = useState<'insert_text' | 'new_block'>(
     'insert_text',
   );
@@ -196,6 +205,29 @@ export function DocumentTemplateDesigner({
         : { maxX: 100, maxY: 100 },
     [selectedElement],
   );
+
+  useEffect(() => {
+    if (!selectedElement) return;
+    setCoordDrafts((prev) => ({
+      x: focusedCoordField === 'x' ? prev.x : String(selectedElement.x ?? 0),
+      y: focusedCoordField === 'y' ? prev.y : String(selectedElement.y ?? 0),
+      width:
+        focusedCoordField === 'width'
+          ? prev.width
+          : String(selectedElement.width ?? 20),
+      height:
+        focusedCoordField === 'height'
+          ? prev.height
+          : String(selectedElement.height ?? 10),
+    }));
+  }, [
+    focusedCoordField,
+    selectedElement?.elementId,
+    selectedElement?.x,
+    selectedElement?.y,
+    selectedElement?.width,
+    selectedElement?.height,
+  ]);
 
   const usesFolio = !includeFormVariables || serviceUsesFolio(identificationMode);
   const usesDocumentNumber =
@@ -2165,10 +2197,23 @@ export function DocumentTemplateDesigner({
                                     min={0}
                                     max={selectedElementBounds.maxX}
                                     disabled={Boolean(selectedElement.locked)}
-                                    value={selectedElement.x ?? 0}
+                                    value={
+                                      focusedCoordField === 'x'
+                                        ? coordDrafts.x
+                                        : (selectedElement.x ?? 0)
+                                    }
+                                    onFocus={() => {
+                                      setFocusedCoordField('x');
+                                      setCoordDrafts((prev) => ({
+                                        ...prev,
+                                        x: String(selectedElement.x ?? 0),
+                                      }));
+                                    }}
                                     onChange={(e) => {
-                                      if (e.target.value === '') return;
-                                      const parsed = Number(e.target.value);
+                                      const raw = e.target.value;
+                                      setCoordDrafts((prev) => ({ ...prev, x: raw }));
+                                      if (raw.trim() === '' || raw.endsWith('.')) return;
+                                      const parsed = Number(raw);
                                       if (!Number.isFinite(parsed)) return;
                                       updateTemplateElement(
                                         selectedElement.elementId,
@@ -2178,6 +2223,25 @@ export function DocumentTemplateDesigner({
                                           parsed,
                                         ),
                                       );
+                                    }}
+                                    onBlur={() => {
+                                      setFocusedCoordField(null);
+                                      const parsed = Number(coordDrafts.x);
+                                      const finalCoords = setManualElementCoordinate(
+                                        selectedElement,
+                                        'x',
+                                        Number.isFinite(parsed)
+                                          ? parsed
+                                          : (selectedElement.x ?? 0),
+                                      );
+                                      updateTemplateElement(
+                                        selectedElement.elementId,
+                                        finalCoords,
+                                      );
+                                      setCoordDrafts((prev) => ({
+                                        ...prev,
+                                        x: String(finalCoords.x),
+                                      }));
                                     }}
                                     className="w-full min-h-[34px] px-2 py-1 border border-hairline rounded-sm bg-canvas font-mono disabled:opacity-50"
                                   />
@@ -2192,10 +2256,23 @@ export function DocumentTemplateDesigner({
                                     min={0}
                                     max={selectedElementBounds.maxY}
                                     disabled={Boolean(selectedElement.locked)}
-                                    value={selectedElement.y ?? 0}
+                                    value={
+                                      focusedCoordField === 'y'
+                                        ? coordDrafts.y
+                                        : (selectedElement.y ?? 0)
+                                    }
+                                    onFocus={() => {
+                                      setFocusedCoordField('y');
+                                      setCoordDrafts((prev) => ({
+                                        ...prev,
+                                        y: String(selectedElement.y ?? 0),
+                                      }));
+                                    }}
                                     onChange={(e) => {
-                                      if (e.target.value === '') return;
-                                      const parsed = Number(e.target.value);
+                                      const raw = e.target.value;
+                                      setCoordDrafts((prev) => ({ ...prev, y: raw }));
+                                      if (raw.trim() === '' || raw.endsWith('.')) return;
+                                      const parsed = Number(raw);
                                       if (!Number.isFinite(parsed)) return;
                                       updateTemplateElement(
                                         selectedElement.elementId,
@@ -2205,6 +2282,25 @@ export function DocumentTemplateDesigner({
                                           parsed,
                                         ),
                                       );
+                                    }}
+                                    onBlur={() => {
+                                      setFocusedCoordField(null);
+                                      const parsed = Number(coordDrafts.y);
+                                      const finalCoords = setManualElementCoordinate(
+                                        selectedElement,
+                                        'y',
+                                        Number.isFinite(parsed)
+                                          ? parsed
+                                          : (selectedElement.y ?? 0),
+                                      );
+                                      updateTemplateElement(
+                                        selectedElement.elementId,
+                                        finalCoords,
+                                      );
+                                      setCoordDrafts((prev) => ({
+                                        ...prev,
+                                        y: String(finalCoords.y),
+                                      }));
                                     }}
                                     className="w-full min-h-[34px] px-2 py-1 border border-hairline rounded-sm bg-canvas font-mono disabled:opacity-50"
                                   />
@@ -2219,17 +2315,24 @@ export function DocumentTemplateDesigner({
                                     min={4}
                                     max={100}
                                     disabled={Boolean(selectedElement.locked)}
-                                    value={selectedElement.width ?? 20}
+                                    value={
+                                      focusedCoordField === 'width'
+                                        ? coordDrafts.width
+                                        : (selectedElement.width ?? 20)
+                                    }
+                                    onFocus={() => {
+                                      setFocusedCoordField('width');
+                                      setCoordDrafts((prev) => ({
+                                        ...prev,
+                                        width: String(selectedElement.width ?? 20),
+                                      }));
+                                    }}
                                     onChange={(e) => {
-                                      if (e.target.value === '') return;
-                                      const parsed = Number(e.target.value);
-                                      if (!Number.isFinite(parsed)) return;
-                                      if (parsed < 4) {
-                                        updateTemplateElement(selectedElement.elementId, {
-                                          width: Math.max(0, parsed),
-                                        });
-                                        return;
-                                      }
+                                      const raw = e.target.value;
+                                      setCoordDrafts((prev) => ({ ...prev, width: raw }));
+                                      if (raw.trim() === '' || raw.endsWith('.')) return;
+                                      const parsed = Number(raw);
+                                      if (!Number.isFinite(parsed) || parsed < 4) return;
                                       updateTemplateElement(
                                         selectedElement.elementId,
                                         setElementDimensionWithinPage(
@@ -2239,16 +2342,25 @@ export function DocumentTemplateDesigner({
                                         ),
                                       );
                                     }}
-                                    onBlur={() =>
+                                    onBlur={() => {
+                                      setFocusedCoordField(null);
+                                      const parsed = Number(coordDrafts.width);
+                                      const finalPatch = setElementDimensionWithinPage(
+                                        selectedElement,
+                                        'width',
+                                        Number.isFinite(parsed)
+                                          ? parsed
+                                          : selectedElement.width,
+                                      );
                                       updateTemplateElement(
                                         selectedElement.elementId,
-                                        setElementDimensionWithinPage(
-                                          selectedElement,
-                                          'width',
-                                          selectedElement.width,
-                                        ),
-                                      )
-                                    }
+                                        finalPatch,
+                                      );
+                                      setCoordDrafts((prev) => ({
+                                        ...prev,
+                                        width: String(finalPatch.width),
+                                      }));
+                                    }}
                                     className="w-full min-h-[34px] px-2 py-1 border border-hairline rounded-sm bg-canvas font-mono disabled:opacity-50"
                                   />
                                 </label>
@@ -2262,17 +2374,24 @@ export function DocumentTemplateDesigner({
                                     min={3}
                                     max={100}
                                     disabled={Boolean(selectedElement.locked)}
-                                    value={selectedElement.height ?? 10}
+                                    value={
+                                      focusedCoordField === 'height'
+                                        ? coordDrafts.height
+                                        : (selectedElement.height ?? 10)
+                                    }
+                                    onFocus={() => {
+                                      setFocusedCoordField('height');
+                                      setCoordDrafts((prev) => ({
+                                        ...prev,
+                                        height: String(selectedElement.height ?? 10),
+                                      }));
+                                    }}
                                     onChange={(e) => {
-                                      if (e.target.value === '') return;
-                                      const parsed = Number(e.target.value);
-                                      if (!Number.isFinite(parsed)) return;
-                                      if (parsed < 3) {
-                                        updateTemplateElement(selectedElement.elementId, {
-                                          height: Math.max(0, parsed),
-                                        });
-                                        return;
-                                      }
+                                      const raw = e.target.value;
+                                      setCoordDrafts((prev) => ({ ...prev, height: raw }));
+                                      if (raw.trim() === '' || raw.endsWith('.')) return;
+                                      const parsed = Number(raw);
+                                      if (!Number.isFinite(parsed) || parsed < 3) return;
                                       updateTemplateElement(
                                         selectedElement.elementId,
                                         setElementDimensionWithinPage(
@@ -2282,16 +2401,25 @@ export function DocumentTemplateDesigner({
                                         ),
                                       );
                                     }}
-                                    onBlur={() =>
+                                    onBlur={() => {
+                                      setFocusedCoordField(null);
+                                      const parsed = Number(coordDrafts.height);
+                                      const finalPatch = setElementDimensionWithinPage(
+                                        selectedElement,
+                                        'height',
+                                        Number.isFinite(parsed)
+                                          ? parsed
+                                          : selectedElement.height,
+                                      );
                                       updateTemplateElement(
                                         selectedElement.elementId,
-                                        setElementDimensionWithinPage(
-                                          selectedElement,
-                                          'height',
-                                          selectedElement.height,
-                                        ),
-                                      )
-                                    }
+                                        finalPatch,
+                                      );
+                                      setCoordDrafts((prev) => ({
+                                        ...prev,
+                                        height: String(finalPatch.height),
+                                      }));
+                                    }}
                                     className="w-full min-h-[34px] px-2 py-1 border border-hairline rounded-sm bg-canvas font-mono disabled:opacity-50"
                                   />
                                 </label>

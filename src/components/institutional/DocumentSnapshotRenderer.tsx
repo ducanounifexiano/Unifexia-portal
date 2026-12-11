@@ -465,6 +465,9 @@ export function DocumentSnapshotRenderer({
                   return (
                     <div
                       key={el.elementId}
+                      onClick={(e) => {
+                        if (interactive) e.stopPropagation();
+                      }}
                       onPointerDown={(e) =>
                         handlePointerDownElement(e, pageSpec.pageId, el, 'move')
                       }
@@ -509,6 +512,7 @@ export function DocumentSnapshotRenderer({
 
                       {isSelected && !el.locked && onResizeElement && (
                         <div
+                          onClick={(e) => e.stopPropagation()}
                           onPointerDown={(e) =>
                             handlePointerDownElement(e, pageSpec.pageId, el, 'resize')
                           }

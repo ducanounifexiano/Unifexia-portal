@@ -2,7 +2,10 @@ import {
   collection,
   doc,
   getDocs,
+  query,
   serverTimestamp,
+  setDoc,
+  where,
   writeBatch,
 } from 'firebase/firestore';
 import { db } from '../config';
@@ -12,6 +15,14 @@ import {
   createDefaultFolioConfig,
   createDefaultTemplateConfig,
 } from '../../documentUtils/documentRenderer';
+import {
+  LEGACY_CONSOLIDATION_DISMISS_ACTION,
+  LEGACY_CONSOLIDATION_DISMISS_TARGET_ID,
+  LEGACY_CONSOLIDATION_MIGRATE_ACTION,
+  buildDismissalAuditSummary,
+  resolveDismissedLegacyServiceKeys,
+  type ConsolidationAuditLogLike,
+} from '../../documentUtils/legacyConsolidationState';
 import { mapLegacyCategoryToOfficial } from '../../documentLabels';
 import { generateSafeId, sanitizeText } from '../../validation/schemas';
 import {
@@ -491,7 +502,7 @@ export async function migrateLegacyServicesToNewModules(input: {
         operatorId: input.actorUid,
         operatorName: sanitizeText(input.operatorName || input.actorEmail, 120),
         operatorEmail: input.actorEmail.slice(0, 254),
-        action: 'migrate_legacy_services',
+        action: LEGACY_CONSOLIDATION_MIGRATE_ACTION,
         module: 'documents',
         targetCollection: 'documentServices',
         targetId: 'legacy_services_migration',
@@ -501,8 +512,110 @@ export async function migrateLegacyServicesToNewModules(input: {
       await batch.commit();
     }
 
+    clearLocalDismissedLegacyMirror();
     return report;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, 'documentServices');
+  }
+}
+
+const LOCAL_DISMISSED_LEGACY_STORAGE_KEY = 'unifexia_dismissed_legacy_doc_keys_v1';
+
+function readLocalDismissedLegacyMirror(): Set<string> {
+  if (typeof window === 'undefined' || !window.localStorage) return new Set();
+  try {
+    const raw = window.localStorage.getItem(LOCAL_DISMISSED_LEGACY_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((item): item is string => typeof item === 'string'));
+  } catch {
+    return new Set();
+  }
+}
+
+function writeLocalDismissedLegacyMirror(keys: Iterable<string>): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(
+      LOCAL_DISMISSED_LEGACY_STORAGE_KEY,
+      JSON.stringify(Array.from(new Set(keys))),
+    );
+  } catch {
+    // Ignorar errores de almacenamiento local restringido
+  }
+}
+
+function clearLocalDismissedLegacyMirror(): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.removeItem(LOCAL_DISMISSED_LEGACY_STORAGE_KEY);
+  } catch {
+    // Ignorar errores de almacenamiento local restringido
+  }
+}
+
+/**
+ * Consulta las claves de consolidación heredada descartadas voluntariamente
+ * desde los asientos de auditoría en Firestore (con respaldo local si falla lectura).
+ */
+export async function fetchDismissedLegacyServiceKeys(): Promise<Set<string>> {
+  try {
+    const snap = await getDocs(
+      query(
+        collection(db, 'auditLogs'),
+        where('action', 'in', [
+          LEGACY_CONSOLIDATION_DISMISS_ACTION,
+          LEGACY_CONSOLIDATION_MIGRATE_ACTION,
+        ]),
+      ),
+    );
+    const logs = snap.docs.map((d) => d.data() as ConsolidationAuditLogLike);
+    const resolved = resolveDismissedLegacyServiceKeys(logs);
+    if (resolved.size > 0) {
+      writeLocalDismissedLegacyMirror(resolved);
+    } else {
+      clearLocalDismissedLegacyMirror();
+    }
+    return resolved;
+  } catch {
+    return readLocalDismissedLegacyMirror();
+  }
+}
+
+/**
+ * Registra que el administrador decidió «No consolidar» tras eliminar un servicio
+ * de forma voluntaria, ocultando el aviso de forma persistente sin recrear servicios.
+ */
+export async function dismissPendingLegacyServiceConsolidation(input: {
+  actorUid: string;
+  actorEmail: string;
+  operatorName: string;
+  dismissedKeys: string[];
+}): Promise<void> {
+  const cleanKeys = Array.from(new Set(input.dismissedKeys.filter(Boolean)));
+  const existingLocal = readLocalDismissedLegacyMirror();
+  for (const key of cleanKeys) existingLocal.add(key);
+  writeLocalDismissedLegacyMirror(existingLocal);
+
+  const logId = generateSafeId('log');
+  try {
+    await setDoc(doc(db, 'auditLogs', logId), {
+      logId,
+      actorUid: input.actorUid,
+      actorEmail: input.actorEmail.slice(0, 254),
+      adminAccountLabel: 'Administración',
+      operatorId: input.actorUid,
+      operatorName: sanitizeText(input.operatorName || input.actorEmail, 120),
+      operatorEmail: input.actorEmail.slice(0, 254),
+      action: LEGACY_CONSOLIDATION_DISMISS_ACTION,
+      module: 'documents',
+      targetCollection: 'documentServices',
+      targetId: LEGACY_CONSOLIDATION_DISMISS_TARGET_ID,
+      summary: buildDismissalAuditSummary(cleanKeys),
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'auditLogs');
   }
 }

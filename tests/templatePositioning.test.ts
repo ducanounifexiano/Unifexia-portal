@@ -1,6 +1,9 @@
 /// <reference types="node" />
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { DocumentTemplateDesigner } from '../src/components/institutional/DocumentTemplateDesigner.tsx';
 import {
   NUDGE_PRECISION_OPTIONS,
   alignElementHorizontally,
@@ -408,3 +411,38 @@ test('Compatibilidad con todos los tipos de elemento, múltiples páginas y tama
     { x: 80, y: 0 },
   );
 });
+
+test('Renderizado inicial de DocumentTemplateDesigner muestra alineación visual y desplazamiento fino con Posicionamiento avanzado cerrado por defecto', () => {
+  const config = createDefaultTemplateConfig('Certificado Oficial');
+  const html = renderToStaticMarkup(
+    React.createElement(DocumentTemplateDesigner, {
+      templateConfig: config,
+      onChangeTemplateConfig: () => {},
+      documentTitle: 'Certificado Oficial',
+      folioPreview: 'UNX-2026-0001',
+      issuerEntityName: 'Ducanado de Unifexia',
+      issuerAuthorityName: 'Autoridad Emisora',
+      issuerAuthorityTitle: 'Dirección Documental',
+      allSignatures: [],
+      allSeals: [],
+      eligibleSignatures: [],
+      eligibleSeals: [],
+      actorUid: 'admin_1',
+    }),
+  );
+
+  assert.equal(html.includes('Posición del elemento en la página'), true);
+  assert.equal(html.includes('Alineación horizontal'), true);
+  assert.equal(html.includes('Alineación vertical'), true);
+  assert.equal(html.includes('Desplazamiento fino'), true);
+  assert.equal(html.includes('1%'), true);
+  assert.equal(html.includes('0.5%'), true);
+  assert.equal(html.includes('0.1%'), true);
+  assert.equal(html.includes('Alineación del texto'), true);
+  assert.equal(html.includes('Posicionamiento avanzado'), true);
+  assert.equal(html.includes('aria-expanded="false"'), true);
+  // Los campos manuales X e Y no aparecen visibles hasta abrir Posicionamiento avanzado
+  assert.equal(html.includes('Posición X (%)'), false);
+  assert.equal(html.includes('Posición Y (%)'), false);
+});
+
