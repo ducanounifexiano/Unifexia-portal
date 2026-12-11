@@ -321,6 +321,8 @@ export function DocumentsModule() {
 
   // Mini-panel de configuración de servicio convencional (5 pestañas)
   if (selectedServiceForConfig && user?.email) {
+    const canConfigureInstitutionalEffects =
+      adminCategory === 'master_admin' || Boolean(adminRecord?.modules?.statuses);
     return (
       <DocServiceConfigPanel
         service={selectedServiceForConfig}
@@ -331,6 +333,7 @@ export function DocumentsModule() {
         actorUid={user.uid}
         actorEmail={user.email}
         canManageService={canManageServices}
+        canConfigureInstitutionalEffects={canConfigureInstitutionalEffects}
         onBack={() => setSelectedServiceForConfig(null)}
         onSaved={loadAll}
       />

@@ -11,9 +11,24 @@ import {
   formatFolioFromConfig,
 } from '../../../../lib/documentUtils/documentRenderer';
 import {
+  computeDocumentExpirationDate,
+  formatDocumentNumberFromConfig,
+  formatIsoDateWithConfig,
+  formatValiditySummary,
+  getServerTodayIsoInTimezone,
+  normalizeDateConfig,
+  normalizeDocumentValidityConfig,
+  normalizeIdentificationMode,
+  serviceUsesDocumentNumber,
+  serviceUsesFolio,
+  validateDocumentNumberString,
+} from '../../../../lib/documentUtils/documentFormats';
+import {
   allocateNextFolioFromServer,
+  checkIdentifierAvailabilityFromServer,
   issueDocumentFromService,
 } from '../../../../lib/firebase/services/documentationService';
+import type { AutomaticStatusExecutionResult } from '../../../../lib/firebase/services/statusesService';
 import type {
   AdminCategory,
   DocumentAccessTier,
@@ -90,11 +105,31 @@ export function ManualIssuanceWorkbench({
     [eligibleServices, selectedServiceId],
   );
 
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const identificationMode = normalizeIdentificationMode(activeService?.identificationMode);
+  const usesFolio = serviceUsesFolio(identificationMode);
+  const usesDocNumber = serviceUsesDocumentNumber(identificationMode);
+  const dateConfig = useMemo(
+    () => normalizeDateConfig(activeService?.dateConfig),
+    [activeService],
+  );
+  const validityConfig = useMemo(
+    () => normalizeDocumentValidityConfig(activeService?.validityConfig),
+    [activeService],
+  );
+  const todayIso = useMemo(
+    () => getServerTodayIsoInTimezone(validityConfig.timezone),
+    [validityConfig.timezone],
+  );
   const allowManualOverride = Boolean(activeService?.folioConfig?.allowManualOverride);
+  const allowDocNumManualOverride = Boolean(
+    activeService?.documentNumberConfig?.allowManualOverride,
+  );
   const [manualOverrideEnabled, setManualOverrideEnabled] = useState(false);
   const [manualFolio, setManualFolio] = useState('');
   const [manualIssueDate, setManualIssueDate] = useState(todayIso);
+  const [manualDocNumberEnabled, setManualDocNumberEnabled] = useState(false);
+  const [manualDocumentNumber, setManualDocumentNumber] = useState('');
+  const [specificExpirationDate, setSpecificExpirationDate] = useState('');
   const [overrideReason, setOverrideReason] = useState('');
 
   const [recipientUid, setRecipientUid] = useState('');
@@ -110,6 +145,8 @@ export function ManualIssuanceWorkbench({
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [lastIssued, setLastIssued] = useState<DocumentRecord | null>(null);
+  const [lastStatusExecution, setLastStatusExecution] =
+    useState<AutomaticStatusExecutionResult | null>(null);
   const [viewingIssuedDoc, setViewingIssuedDoc] = useState<DocumentRecord | null>(null);
 
   useEffect(() => {
@@ -119,28 +156,64 @@ export function ManualIssuanceWorkbench({
     );
     setManualOverrideEnabled(false);
     setManualFolio('');
-    setManualIssueDate(new Date().toISOString().slice(0, 10));
+    setManualIssueDate(getServerTodayIsoInTimezone(activeService.validityConfig?.timezone));
+    setManualDocNumberEnabled(false);
+    setManualDocumentNumber('');
+    setSpecificExpirationDate('');
     setOverrideReason('');
     setReviewConfirmed(false);
     setErrorMsg(null);
+    setLastStatusExecution(null);
   }, [activeService?.serviceId]);
 
   const predictedAutomaticFolio = useMemo(() => {
-    if (!activeService) return 'UNX-DOC-0001';
+    if (!activeService || !usesFolio) return '';
     return formatFolioFromConfig(
       activeService.folioConfig || {
         prefix: activeService.emissionConfig?.folioPrefix || activeService.code || 'UNX-DOC',
       },
     );
-  }, [activeService]);
+  }, [activeService, usesFolio]);
 
-  const previewFolio =
-    manualOverrideEnabled && allowManualOverride && manualFolio.trim()
+  const predictedAutomaticDocNumber = useMemo(() => {
+    if (!activeService || !usesDocNumber) return '';
+    return formatDocumentNumberFromConfig(activeService.documentNumberConfig);
+  }, [activeService, usesDocNumber]);
+
+  const previewFolio = usesFolio
+    ? manualOverrideEnabled && allowManualOverride && manualFolio.trim()
       ? manualFolio.trim()
-      : predictedAutomaticFolio;
+      : predictedAutomaticFolio
+    : '';
+
+  const previewDocumentNumber = usesDocNumber
+    ? manualDocNumberEnabled && allowDocNumManualOverride && manualDocumentNumber.trim()
+      ? manualDocumentNumber.trim()
+      : predictedAutomaticDocNumber
+    : '';
 
   const previewDate =
     manualOverrideEnabled && allowManualOverride ? manualIssueDate : todayIso;
+
+  const previewExpirationEval = useMemo(
+    () =>
+      computeDocumentExpirationDate({
+        startDateISO: previewDate,
+        config: validityConfig,
+        specificExpirationDateISO:
+          validityConfig.mode === 'specific_date' ? specificExpirationDate : undefined,
+      }),
+    [previewDate, validityConfig, specificExpirationDate],
+  );
+
+  const previewExpiresAtISO = previewExpirationEval.valid
+    ? previewExpirationEval.expiresAtISO
+    : '';
+  const previewValiditySummary = formatValiditySummary(
+    validityConfig,
+    previewExpiresAtISO,
+    dateConfig,
+  );
 
   const handleSelectRecipientAccount = (uid: string) => {
     setRecipientUid(uid);
@@ -162,10 +235,15 @@ export function ManualIssuanceWorkbench({
         issuerAuthorityName: activeService.issuerAuthorityName,
         issuerAuthorityTitle: activeService.issuerAuthorityTitle,
         folio: previewFolio,
+        documentNumber: previewDocumentNumber,
         verificationCode: 'VISTA-PREVIA',
         issueDate: previewDate,
+        expiresAtISO: previewExpiresAtISO,
+        validityConfig,
+        dateConfig,
         recipientFullName: recipientFullName || 'Destinatario por definir',
         formValues,
+        formFields: activeService.formFields || [],
       });
       return buildImmutableRenderedSnapshot({
         templateConfig: activeService.templateConfig,
@@ -183,7 +261,11 @@ export function ManualIssuanceWorkbench({
   }, [
     activeService,
     previewFolio,
+    previewDocumentNumber,
     previewDate,
+    previewExpiresAtISO,
+    validityConfig,
+    dateConfig,
     recipientFullName,
     formValues,
     signatures,
@@ -204,14 +286,50 @@ export function ManualIssuanceWorkbench({
       return;
     }
 
-    if (manualOverrideEnabled && allowManualOverride) {
-      if (!manualFolio.trim() || manualFolio.trim().length < 3) {
+    const isFolioOrDateOverride = manualOverrideEnabled && allowManualOverride;
+    const isDocNumOverride =
+      usesDocNumber && manualDocNumberEnabled && allowDocNumManualOverride;
+
+    if (isFolioOrDateOverride) {
+      if (usesFolio && (!manualFolio.trim() || manualFolio.trim().length < 3)) {
         setErrorMsg('Si activa sobrescritura manual debe indicar el folio personalizado.');
         return;
       }
-      if (overrideReason.trim().length < 5) {
+      if (!manualIssueDate) {
+        setErrorMsg('Debe indicar una fecha válida de emisión.');
+        return;
+      }
+    }
+
+    let validatedManualDocNum = '';
+    if (isDocNumOverride) {
+      const checkDoc = validateDocumentNumberString(manualDocumentNumber);
+      if (!checkDoc.valid) {
         setErrorMsg(
-          'La sobrescritura manual de folio/fecha exige una justificación de al menos 5 caracteres.',
+          checkDoc.reason || 'El número de documento manual no tiene un formato válido.',
+        );
+        return;
+      }
+      validatedManualDocNum = checkDoc.normalized;
+    }
+
+    if ((isFolioOrDateOverride || isDocNumOverride) && overrideReason.trim().length < 5) {
+      setErrorMsg(
+        'La captura o sobrescritura manual exige una justificación de al menos 5 caracteres.',
+      );
+      return;
+    }
+
+    if (validityConfig.mode === 'specific_date') {
+      const expCheck = computeDocumentExpirationDate({
+        startDateISO: isFolioOrDateOverride ? manualIssueDate : todayIso,
+        config: validityConfig,
+        specificExpirationDateISO: specificExpirationDate,
+      });
+      if (!expCheck.valid) {
+        setErrorMsg(
+          expCheck.reason ||
+            'Debe capturar una fecha determinada de vencimiento igual o posterior a la fecha de emisión.',
         );
         return;
       }
@@ -231,27 +349,54 @@ export function ManualIssuanceWorkbench({
     setSubmitting(true);
     setErrorMsg(null);
     try {
-      let finalFolio = manualFolio.trim();
-      let finalIssueDate = manualIssueDate;
-      const isOverride = manualOverrideEnabled && allowManualOverride;
+      if ((usesFolio && isFolioOrDateOverride) || isDocNumOverride) {
+        const avail = await checkIdentifierAvailabilityFromServer({
+          folio: usesFolio && isFolioOrDateOverride ? manualFolio.trim() : undefined,
+          documentNumber: isDocNumOverride ? validatedManualDocNum : undefined,
+        });
+        if (!avail.available) {
+          throw new Error(
+            avail.reason ||
+              'El folio o número de documento capturado manualmente ya existe en el registro oficial.',
+          );
+        }
+      }
 
-      if (!isOverride) {
-        const allocated = await allocateNextFolioFromServer(activeService.serviceId);
-        finalFolio = allocated.folio;
-        finalIssueDate = allocated.serverIssueDate;
+      let finalFolio = usesFolio && isFolioOrDateOverride ? manualFolio.trim() : '';
+      let finalDocumentNumber = isDocNumOverride ? validatedManualDocNum : '';
+      let finalIssueDate = isFolioOrDateOverride ? manualIssueDate : todayIso;
+
+      const needsAutoFolio = usesFolio && !isFolioOrDateOverride;
+      const needsAutoDocNumber = usesDocNumber && !isDocNumOverride;
+      if (needsAutoFolio || needsAutoDocNumber) {
+        const allocated = await allocateNextFolioFromServer(
+          activeService.serviceId,
+          false,
+          validityConfig.mode === 'specific_date' ? specificExpirationDate : undefined,
+        );
+        if (needsAutoFolio) finalFolio = allocated.folio;
+        if (needsAutoDocNumber) finalDocumentNumber = allocated.documentNumber;
+        if (!isFolioOrDateOverride && allocated.serverIssueDate) {
+          finalIssueDate = allocated.serverIssueDate;
+        }
       }
 
       const issued = await issueDocumentFromService({
         service: activeService,
-        folio: finalFolio,
+        folio: usesFolio ? finalFolio : '',
+        documentNumber: usesDocNumber ? finalDocumentNumber : '',
         recipientFullName,
         recipientUid: recipientUid || undefined,
         recipientReference,
         recipientContactEmail,
         issueDate: finalIssueDate,
+        specificExpirationDate:
+          validityConfig.mode === 'specific_date' ? specificExpirationDate : undefined,
         accessTierOverride,
-        folioOverridden: isOverride,
-        folioOverrideReason: isOverride ? overrideReason : undefined,
+        folioOverridden: isFolioOrDateOverride,
+        documentNumberOverridden: isDocNumOverride,
+        folioOverrideReason:
+          isFolioOrDateOverride || isDocNumOverride ? overrideReason : undefined,
         formValues,
         signatures,
         seals,
@@ -261,9 +406,13 @@ export function ManualIssuanceWorkbench({
         operatorName,
       });
       setLastIssued(issued);
+      setLastStatusExecution(issued.statusExecution || null);
       setManualFolio('');
+      setManualDocumentNumber('');
+      setSpecificExpirationDate('');
       setOverrideReason('');
       setManualOverrideEnabled(false);
+      setManualDocNumberEnabled(false);
       setReviewConfirmed(false);
       onIssuedSuccess(issued);
     } catch (err) {
@@ -321,14 +470,44 @@ export function ManualIssuanceWorkbench({
             <div className="flex items-center gap-2 font-semibold">
               <CheckCircle2 className="w-4 h-4 shrink-0" />
               <span>
-                Documento emitido: Folio {lastIssued.folio} · Código{' '}
-                {lastIssued.verificationCode}
+                Documento emitido:{' '}
+                {[
+                  lastIssued.folio ? `Folio ${lastIssued.folio}` : '',
+                  lastIssued.documentNumber ? `N° ${lastIssued.documentNumber}` : '',
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}{' '}
+                · Código {lastIssued.verificationCode}
               </span>
             </div>
             <p>
               El snapshot visual multipágina con firma y sello quedó congelado
               inmutablemente en el historial e índice de verificación.
             </p>
+            {lastStatusExecution &&
+              (lastStatusExecution.grantedNames.length > 0 ||
+                lastStatusExecution.skippedReasons.length > 0 ||
+                lastStatusExecution.warning) && (
+                <div className="border border-emerald-300 bg-white/80 p-2.5 rounded-sm space-y-1 text-[11px] text-navy-deep">
+                  {lastStatusExecution.grantedNames.length > 0 && (
+                    <p>
+                      <strong>Estados institucionales concedidos:</strong>{' '}
+                      {lastStatusExecution.grantedNames.join(', ')}
+                    </p>
+                  )}
+                  {lastStatusExecution.skippedReasons.length > 0 && (
+                    <p className="text-ink-muted">
+                      <strong>Condiciones no otorgadas:</strong>{' '}
+                      {lastStatusExecution.skippedReasons.join(' | ')}
+                    </p>
+                  )}
+                  {lastStatusExecution.warning && (
+                    <p className="text-amber-900">
+                      <strong>Aviso de sincronización:</strong> {lastStatusExecution.warning}
+                    </p>
+                  )}
+                </div>
+              )}
             {lastIssued.renderedSnapshot && (
               <div>
                 <button
@@ -386,35 +565,61 @@ export function ManualIssuanceWorkbench({
           )}
         </div>
 
-        {/* 2. Folio automático + Fecha oficial del servidor (con override controlado) */}
+        {/* 2. Identificadores, fecha oficial y vigencia */}
         <div className="border border-hairline bg-canvas p-3.5 rounded-sm space-y-3 text-xs">
           <div className="text-[11px] font-bold uppercase tracking-[0.08em] text-navy-deep border-b border-hairline pb-1.5">
-            2. Foliado y fecha oficial
+            2. Identificación documental, fecha oficial y vigencia
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {usesFolio && (
+              <div>
+                <span className="font-semibold text-navy-deep block mb-1">
+                  Folio automático consecutivo
+                </span>
+                {manualOverrideEnabled && allowManualOverride ? (
+                  <input
+                    type="text"
+                    required
+                    value={manualFolio}
+                    onChange={(e) => setManualFolio(e.target.value)}
+                    placeholder={predictedAutomaticFolio}
+                    className="w-full min-h-[38px] px-3 py-1.5 border border-amber-400 rounded-sm bg-surface text-sm font-mono"
+                  />
+                ) : (
+                  <div className="w-full min-h-[38px] px-3 py-2 border border-hairline rounded-sm bg-surface text-sm font-mono text-sovereign-blue">
+                    {predictedAutomaticFolio}{' '}
+                    <span className="text-[10px] text-ink-muted">(asignación atómica)</span>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {usesDocNumber && (
+              <div>
+                <span className="font-semibold text-navy-deep block mb-1">
+                  Número de documento alfanumérico
+                </span>
+                {manualDocNumberEnabled && allowDocNumManualOverride ? (
+                  <input
+                    type="text"
+                    required
+                    value={manualDocumentNumber}
+                    onChange={(e) => setManualDocumentNumber(e.target.value)}
+                    placeholder={predictedAutomaticDocNumber}
+                    className="w-full min-h-[38px] px-3 py-1.5 border border-amber-400 rounded-sm bg-surface text-sm font-mono"
+                  />
+                ) : (
+                  <div className="w-full min-h-[38px] px-3 py-2 border border-hairline rounded-sm bg-surface text-sm font-mono text-sovereign-blue">
+                    {predictedAutomaticDocNumber}{' '}
+                    <span className="text-[10px] text-ink-muted">(asignación atómica)</span>
+                  </div>
+                )}
+              </div>
+            )}
+
             <div>
               <span className="font-semibold text-navy-deep block mb-1">
-                Folio automático consecutivo
-              </span>
-              {manualOverrideEnabled && allowManualOverride ? (
-                <input
-                  type="text"
-                  required
-                  value={manualFolio}
-                  onChange={(e) => setManualFolio(e.target.value)}
-                  placeholder={predictedAutomaticFolio}
-                  className="w-full min-h-[38px] px-3 py-1.5 border border-amber-400 rounded-sm bg-surface text-sm font-mono"
-                />
-              ) : (
-                <div className="w-full min-h-[38px] px-3 py-2 border border-hairline rounded-sm bg-surface text-sm font-mono text-sovereign-blue">
-                  {predictedAutomaticFolio}{' '}
-                  <span className="text-[10px] text-ink-muted">(asignación atómica)</span>
-                </div>
-              )}
-            </div>
-            <div>
-              <span className="font-semibold text-navy-deep block mb-1">
-                Fecha oficial de emisión
+                Fecha oficial de emisión ({validityConfig.timezone || 'America/Mexico_City'})
               </span>
               {manualOverrideEnabled && allowManualOverride ? (
                 <input
@@ -425,35 +630,86 @@ export function ManualIssuanceWorkbench({
                   className="w-full min-h-[38px] px-3 py-1.5 border border-amber-400 rounded-sm bg-surface text-sm font-mono"
                 />
               ) : (
-                <div className="w-full min-h-[38px] px-3 py-2 border border-hairline rounded-sm bg-surface text-sm font-mono text-navy-deep">
-                  {todayIso}{' '}
-                  <span className="text-[10px] text-ink-muted">(fecha del servidor)</span>
+                <div className="w-full min-h-[38px] px-3 py-2 border border-hairline rounded-sm bg-surface text-sm text-navy-deep">
+                  <span className="font-semibold">{formatIsoDateWithConfig(todayIso, dateConfig)}</span>{' '}
+                  <span className="font-mono text-[10px] text-ink-muted">({todayIso} · servidor)</span>
+                </div>
+              )}
+            </div>
+
+            <div>
+              <span className="font-semibold text-navy-deep block mb-1">
+                {validityConfig.mode === 'specific_date'
+                  ? 'Fecha determinada de vencimiento *'
+                  : 'Vigencia configurada del documento'}
+              </span>
+              {validityConfig.mode === 'specific_date' ? (
+                <input
+                  type="date"
+                  required
+                  min={previewDate}
+                  value={specificExpirationDate}
+                  onChange={(e) => setSpecificExpirationDate(e.target.value)}
+                  className="w-full min-h-[38px] px-3 py-1.5 border border-sovereign-blue/50 rounded-sm bg-surface text-sm font-mono"
+                />
+              ) : (
+                <div className="w-full min-h-[38px] px-3 py-2 border border-hairline rounded-sm bg-surface text-navy-deep">
+                  <span className="font-semibold">{previewValiditySummary}</span>
+                  {previewExpiresAtISO && (
+                    <span className="block text-[11px] text-ink-muted">
+                      Vence: {formatIsoDateWithConfig(previewExpiresAtISO, dateConfig)} ({previewExpiresAtISO})
+                    </span>
+                  )}
                 </div>
               )}
             </div>
           </div>
 
-          {allowManualOverride && (
+          {(allowManualOverride || (usesDocNumber && allowDocNumManualOverride)) && (
             <div className="space-y-2 border-t border-hairline pt-2.5">
-              <label className="inline-flex items-center gap-2 font-semibold text-amber-900 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={manualOverrideEnabled}
-                  onChange={(e) => {
-                    const checked = e.target.checked;
-                    setManualOverrideEnabled(checked);
-                    if (checked && !manualFolio) {
-                      setManualFolio(predictedAutomaticFolio);
-                    }
-                  }}
-                />
-                <span>Sobrescribir folio o fecha manualmente (caso excepcional)</span>
-              </label>
+              {allowManualOverride && (
+                <label className="inline-flex items-center gap-2 font-semibold text-amber-900 cursor-pointer mr-4">
+                  <input
+                    type="checkbox"
+                    checked={manualOverrideEnabled}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setManualOverrideEnabled(checked);
+                      if (checked && usesFolio && !manualFolio) {
+                        setManualFolio(predictedAutomaticFolio);
+                      }
+                    }}
+                  />
+                  <span>
+                    {usesFolio
+                      ? 'Sobrescribir folio o fecha manualmente (caso excepcional)'
+                      : 'Sobrescribir fecha oficial manualmente (caso excepcional)'}
+                  </span>
+                </label>
+              )}
 
-              {manualOverrideEnabled && (
+              {usesDocNumber && allowDocNumManualOverride && (
+                <label className="inline-flex items-center gap-2 font-semibold text-amber-900 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={manualDocNumberEnabled}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setManualDocNumberEnabled(checked);
+                      if (checked && !manualDocumentNumber) {
+                        setManualDocumentNumber(predictedAutomaticDocNumber);
+                      }
+                    }}
+                  />
+                  <span>Capturar o modificar número de documento manualmente</span>
+                </label>
+              )}
+
+              {((manualOverrideEnabled && allowManualOverride) ||
+                (usesDocNumber && manualDocNumberEnabled && allowDocNumManualOverride)) && (
                 <label className="block space-y-1">
                   <span className="font-semibold text-navy-deep block">
-                    Justificación obligatoria de sobrescritura *
+                    Justificación obligatoria de captura/sobrescritura manual *
                   </span>
                   <input
                     type="text"
@@ -461,7 +717,7 @@ export function ManualIssuanceWorkbench({
                     minLength={5}
                     value={overrideReason}
                     onChange={(e) => setOverrideReason(e.target.value)}
-                    placeholder="Explique el motivo administrativo del folio o fecha excepcional"
+                    placeholder="Explique el motivo administrativo de la captura o fecha excepcional"
                     className="w-full min-h-[36px] px-3 py-1.5 border border-amber-300 rounded-sm bg-surface"
                   />
                 </label>
@@ -625,19 +881,32 @@ export function ManualIssuanceWorkbench({
                 Vista previa previa a emisión
               </h4>
               <p className="text-[11px] text-ink-muted">
-                Muestra en vivo con marca de agua; aún no consume folio ni emite PDF
+                Muestra en vivo con marca de agua; aún no consume identificadores ni emite PDF
                 oficial.
               </p>
             </div>
             <span className="text-[11px] font-mono text-ink-muted">
-              Folio previsto: {previewFolio}
+              {[
+                previewFolio ? `Folio: ${previewFolio}` : '',
+                previewDocumentNumber ? `N°: ${previewDocumentNumber}` : '',
+              ]
+                .filter(Boolean)
+                .join(' · ')}
             </span>
           </div>
           <DocumentSnapshotRenderer
             snapshot={liveSnapshot}
             folio={previewFolio}
+            documentNumber={previewDocumentNumber}
             verificationCode="VISTA-PREVIA"
             title={activeService.name}
+            expiresAtISO={previewExpiresAtISO}
+            validitySummary={previewValiditySummary}
+            formattedExpirationDate={
+              previewExpiresAtISO
+                ? formatIsoDateWithConfig(previewExpiresAtISO, dateConfig)
+                : ''
+            }
             isSampleWatermark
           />
         </div>
@@ -652,7 +921,11 @@ export function ManualIssuanceWorkbench({
                   Documento oficial emitido
                 </div>
                 <h3 className="font-serif text-xl text-navy-deep mt-0.5">
-                  {viewingIssuedDoc.title} — Folio {viewingIssuedDoc.folio}
+                  {viewingIssuedDoc.title}
+                  {viewingIssuedDoc.folio ? ` — Folio ${viewingIssuedDoc.folio}` : ''}
+                  {viewingIssuedDoc.documentNumber
+                    ? ` — N° ${viewingIssuedDoc.documentNumber}`
+                    : ''}
                 </h3>
               </div>
               <button
@@ -668,8 +941,12 @@ export function ManualIssuanceWorkbench({
             <DocumentSnapshotRenderer
               snapshot={viewingIssuedDoc.renderedSnapshot}
               folio={viewingIssuedDoc.folio}
+              documentNumber={viewingIssuedDoc.documentNumber}
               verificationCode={viewingIssuedDoc.verificationCode}
               title={viewingIssuedDoc.title}
+              expiresAtISO={viewingIssuedDoc.expiresAtISO}
+              validitySummary={viewingIssuedDoc.validitySummary}
+              formattedExpirationDate={viewingIssuedDoc.formattedExpirationDate}
               showActionToolbar
             />
           </div>

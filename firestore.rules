@@ -76,79 +76,68 @@ service cloud.firestore {
     }
 
     function isMasterAdmin() {
-      return isVerified() &&
-        adminExists() &&
-        adminData().isActive == true &&
-        isMasterCategory(adminData());
+      return isAnyAdmin() && isMasterCategory(adminData());
     }
 
     function hasModule(mod) {
-      return isMasterAdmin() || (
-        isVerified() &&
-        adminExists() &&
-        adminData().isActive == true &&
-        mod != 'settings' &&
-        mod != 'authorities' &&
-        adminData().modules is map &&
-        mod in adminData().modules &&
-        adminData().modules[mod] == true
+      return isAnyAdmin() && (
+        isMasterCategory(adminData()) || (
+          mod != 'settings' &&
+          mod != 'authorities' &&
+          adminData().modules is map &&
+          mod in adminData().modules &&
+          adminData().modules[mod] == true
+        )
       );
     }
 
     function hasAnyModule2(m1, m2) {
-      return isMasterAdmin() || (
-        isVerified() &&
-        adminExists() &&
-        adminData().isActive == true &&
-        adminData().modules is map && (
-          (m1 in adminData().modules && adminData().modules[m1] == true) ||
-          (m2 in adminData().modules && adminData().modules[m2] == true)
+      return isAnyAdmin() && (
+        isMasterCategory(adminData()) || (
+          adminData().modules is map && (
+            (m1 in adminData().modules && adminData().modules[m1] == true) ||
+            (m2 in adminData().modules && adminData().modules[m2] == true)
+          )
         )
       );
     }
 
     function hasAnyModule3(m1, m2, m3) {
-      return isMasterAdmin() || (
-        isVerified() &&
-        adminExists() &&
-        adminData().isActive == true &&
-        adminData().modules is map && (
-          (m1 in adminData().modules && adminData().modules[m1] == true) ||
-          (m2 in adminData().modules && adminData().modules[m2] == true) ||
-          (m3 in adminData().modules && adminData().modules[m3] == true)
+      return isAnyAdmin() && (
+        isMasterCategory(adminData()) || (
+          adminData().modules is map && (
+            (m1 in adminData().modules && adminData().modules[m1] == true) ||
+            (m2 in adminData().modules && adminData().modules[m2] == true) ||
+            (m3 in adminData().modules && adminData().modules[m3] == true)
+          )
         )
       );
     }
 
     function hasGranular(perm, fallbackModule) {
-      return isMasterAdmin() || (
-        hasModule(fallbackModule) && (
-          !('granularPermissions' in adminData()) ||
-          (adminData().granularPermissions is map && (
-            !(perm in adminData().granularPermissions) ||
-            adminData().granularPermissions[perm] == true
-          ))
-        )
+      return hasModule(fallbackModule) && (
+        isMasterCategory(adminData()) ||
+        !('granularPermissions' in adminData()) ||
+        (adminData().granularPermissions is map && (
+          !(perm in adminData().granularPermissions) ||
+          adminData().granularPermissions[perm] == true
+        ))
       );
     }
 
     function hasCentroGranular(perm) {
-      return isMasterAdmin() || (
-        hasModule('documentary_office') && (
-          (
-            perm != 'deleteIssuingResources' &&
-            !('granularPermissions' in adminData())
-          ) ||
-          (
-            'granularPermissions' in adminData() &&
-            adminData().granularPermissions is map && (
-              (perm in adminData().granularPermissions && adminData().granularPermissions[perm] == true) ||
-              (
-                perm != 'deleteIssuingResources' &&
-                !(perm in adminData().granularPermissions) &&
-                'manageIssuersAndSeals' in adminData().granularPermissions &&
-                adminData().granularPermissions.manageIssuersAndSeals == true
-              )
+      return hasModule('documentary_office') && (
+        isMasterCategory(adminData()) ||
+        (perm != 'deleteIssuingResources' && !('granularPermissions' in adminData())) ||
+        (
+          'granularPermissions' in adminData() &&
+          adminData().granularPermissions is map && (
+            (perm in adminData().granularPermissions && adminData().granularPermissions[perm] == true) ||
+            (
+              perm != 'deleteIssuingResources' &&
+              !(perm in adminData().granularPermissions) &&
+              'manageIssuersAndSeals' in adminData().granularPermissions &&
+              adminData().granularPermissions.manageIssuersAndSeals == true
             )
           )
         )
@@ -572,12 +561,17 @@ service cloud.firestore {
           'issueDate', 'fileUrl', 'storagePath', 'status', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'documentId', 'folio', 'verificationCode', 'sha256Checksum', 'title',
+          'documentId', 'folio', 'documentNumber', 'identificationMode',
+          'verificationCode', 'sha256Checksum', 'title',
           'category', 'accessTier', 'ownerUid', 'issuingAuthority', 'issuedByUid',
-          'issueDate', 'fileUrl', 'storagePath', 'status',
+          'issueDate', 'validityStartDate', 'expiresAtISO', 'validityMode',
+          'validitySummary', 'dateFormatPreset', 'dateFormatPattern',
+          'formattedIssueDate', 'formattedExpirationDate',
+          'fileUrl', 'storagePath', 'status',
           'officeRecordId', 'serviceId', 'serviceName', 'originType',
           'emitterEntityId', 'emitterEntityName', 'emitterAuthorityId', 'emitterAuthorityName', 'emitterAuthorityTitle',
-          'formValues', 'renderedSnapshot', 'templateVersionUsed', 'folioOverridden', 'folioOverrideReason',
+          'formValues', 'renderedSnapshot', 'templateVersionUsed',
+          'folioOverridden', 'documentNumberOverridden', 'folioOverrideReason',
           'reissuedFromDocumentId', 'reissuedToDocumentId', 'annulledReason',
           'lastStatusReason', 'lastStatusChangedAtISO',
           'lastStatusChangedByUid', 'lastStatusChangedByName', 'statusHistory',
@@ -588,7 +582,13 @@ service cloud.firestore {
           'createdAt', 'updatedAt'
         ])
         && isValidId(data.documentId) && data.documentId == documentId
-        && isValidId(data.folio) && data.folio.size() >= 3 && data.folio.size() <= 64
+        && data.folio is string && data.folio.size() <= 64
+        && (
+          (isValidId(data.folio) && data.folio.size() >= 3) ||
+          (data.folio == '' && ('documentNumber' in data) && data.documentNumber is string && data.documentNumber.size() >= 2 && data.documentNumber.size() <= 64)
+        )
+        && (!('documentNumber' in data) || (data.documentNumber is string && data.documentNumber.size() <= 64))
+        && (!('identificationMode' in data) || data.identificationMode in ['folio_only', 'document_number_only', 'both'])
         && data.verificationCode is string && data.verificationCode.size() >= 4 && data.verificationCode.size() <= 64
         && data.sha256Checksum is string && data.sha256Checksum.size() <= 128
         && data.title is string && data.title.size() >= 2 && data.title.size() <= 200
@@ -598,44 +598,53 @@ service cloud.firestore {
         && data.issuingAuthority is string && data.issuingAuthority.size() >= 2 && data.issuingAuthority.size() <= 160
         && data.issuedByUid is string && data.issuedByUid.size() >= 1 && data.issuedByUid.size() <= 128
         && data.issueDate is string && data.issueDate.size() >= 4 && data.issueDate.size() <= 40
+        && (!('validityStartDate' in data) || data.validityStartDate is string)
+        && (!('expiresAtISO' in data) || data.expiresAtISO is string)
+        && (!('validityMode' in data) || data.validityMode in ['indefinite', 'days', 'months', 'years', 'specific_date'])
+        && (!('validitySummary' in data) || data.validitySummary is string)
+        && (!('dateFormatPreset' in data) || data.dateFormatPreset in ['iso', 'mdy_slash', 'dmy_slash', 'spanish_long', 'spanish_long_year', 'custom'])
+        && (!('dateFormatPattern' in data) || (data.dateFormatPattern is string && data.dateFormatPattern.size() <= 80))
+        && (!('formattedIssueDate' in data) || data.formattedIssueDate is string)
+        && (!('formattedExpirationDate' in data) || data.formattedExpirationDate is string)
         && data.fileUrl is string && data.fileUrl.size() <= 2048
         && data.storagePath is string && data.storagePath.size() <= 512
         && data.status in ['active', 'revoked', 'draft']
-        && (!('officeRecordId' in data) || (data.officeRecordId is string && data.officeRecordId.size() <= 128))
-        && (!('serviceId' in data) || (data.serviceId is string && data.serviceId.size() <= 128))
-        && (!('serviceName' in data) || (data.serviceName is string && data.serviceName.size() <= 180))
+        && (!('officeRecordId' in data) || data.officeRecordId is string)
+        && (!('serviceId' in data) || data.serviceId is string)
+        && (!('serviceName' in data) || data.serviceName is string)
         && (!('originType' in data) || data.originType in ['manual_module', 'application_approved', 'reissued', 'legacy_direct'])
-        && (!('emitterEntityId' in data) || (data.emitterEntityId is string && data.emitterEntityId.size() <= 128))
-        && (!('emitterEntityName' in data) || (data.emitterEntityName is string && data.emitterEntityName.size() <= 180))
-        && (!('emitterAuthorityId' in data) || (data.emitterAuthorityId is string && data.emitterAuthorityId.size() <= 128))
-        && (!('emitterAuthorityName' in data) || (data.emitterAuthorityName is string && data.emitterAuthorityName.size() <= 180))
-        && (!('emitterAuthorityTitle' in data) || (data.emitterAuthorityTitle is string && data.emitterAuthorityTitle.size() <= 160))
+        && (!('emitterEntityId' in data) || data.emitterEntityId is string)
+        && (!('emitterEntityName' in data) || data.emitterEntityName is string)
+        && (!('emitterAuthorityId' in data) || data.emitterAuthorityId is string)
+        && (!('emitterAuthorityName' in data) || data.emitterAuthorityName is string)
+        && (!('emitterAuthorityTitle' in data) || data.emitterAuthorityTitle is string)
         && (!('formValues' in data) || (data.formValues is map && data.formValues.size() <= 60))
         && (!('renderedSnapshot' in data) || data.renderedSnapshot is map)
         && (!('templateVersionUsed' in data) || data.templateVersionUsed is number)
         && (!('folioOverridden' in data) || data.folioOverridden is bool)
+        && (!('documentNumberOverridden' in data) || data.documentNumberOverridden is bool)
         && (!('folioOverrideReason' in data) || (data.folioOverrideReason is string && data.folioOverrideReason.size() <= 400))
-        && (!('reissuedFromDocumentId' in data) || (data.reissuedFromDocumentId is string && data.reissuedFromDocumentId.size() <= 128))
-        && (!('reissuedToDocumentId' in data) || (data.reissuedToDocumentId is string && data.reissuedToDocumentId.size() <= 128))
+        && (!('reissuedFromDocumentId' in data) || data.reissuedFromDocumentId is string)
+        && (!('reissuedToDocumentId' in data) || data.reissuedToDocumentId is string)
         && (!('annulledReason' in data) || (data.annulledReason is string && data.annulledReason.size() <= 400))
         && (!('lastStatusReason' in data) || (data.lastStatusReason is string && data.lastStatusReason.size() <= 400))
-        && (!('lastStatusChangedAtISO' in data) || (data.lastStatusChangedAtISO is string && data.lastStatusChangedAtISO.size() <= 40))
-        && (!('lastStatusChangedByUid' in data) || (data.lastStatusChangedByUid is string && data.lastStatusChangedByUid.size() <= 128))
-        && (!('lastStatusChangedByName' in data) || (data.lastStatusChangedByName is string && data.lastStatusChangedByName.size() <= 120))
+        && (!('lastStatusChangedAtISO' in data) || data.lastStatusChangedAtISO is string)
+        && (!('lastStatusChangedByUid' in data) || data.lastStatusChangedByUid is string)
+        && (!('lastStatusChangedByName' in data) || data.lastStatusChangedByName is string)
         && (!('statusHistory' in data) || (data.statusHistory is list && data.statusHistory.size() <= 50 && (data.statusHistory.size() == 0 || data.statusHistory[0] is map)))
         && (!('issuanceMode' in data) || data.issuanceMode in ['standard', 'manual_third_party'])
-        && (!('managedByAdminUid' in data) || (data.managedByAdminUid is string && data.managedByAdminUid.size() <= 128))
-        && (!('issuedByOperatorName' in data) || (data.issuedByOperatorName is string && data.issuedByOperatorName.size() <= 120))
-        && (!('issuedByOperatorEmail' in data) || (data.issuedByOperatorEmail is string && data.issuedByOperatorEmail.size() <= 254))
+        && (!('managedByAdminUid' in data) || data.managedByAdminUid is string)
+        && (!('issuedByOperatorName' in data) || data.issuedByOperatorName is string)
+        && (!('issuedByOperatorEmail' in data) || data.issuedByOperatorEmail is string)
         && (!('recipientFullName' in data) || (data.recipientFullName is string && data.recipientFullName.size() <= 120))
         && (!('recipientReference' in data) || (data.recipientReference is string && data.recipientReference.size() <= 240))
         && (!('recipientContactEmail' in data) || (data.recipientContactEmail is string && data.recipientContactEmail.size() <= 254))
-        && (!('linkedApplicationId' in data) || (data.linkedApplicationId is string && data.linkedApplicationId.size() <= 128))
+        && (!('linkedApplicationId' in data) || data.linkedApplicationId is string)
         && (!('deliveryStatus' in data) || data.deliveryStatus in ['not_applicable', 'custodied_for_delivery', 'delivered_to_account'])
-        && (!('deliveredToUid' in data) || (data.deliveredToUid is string && data.deliveredToUid.size() <= 128))
-        && (!('deliveredToEmail' in data) || (data.deliveredToEmail is string && data.deliveredToEmail.size() <= 254))
-        && (!('deliveredAtISO' in data) || (data.deliveredAtISO is string && data.deliveredAtISO.size() <= 40))
-        && (!('deliveredByOperatorName' in data) || (data.deliveredByOperatorName is string && data.deliveredByOperatorName.size() <= 120))
+        && (!('deliveredToUid' in data) || data.deliveredToUid is string)
+        && (!('deliveredToEmail' in data) || data.deliveredToEmail is string)
+        && (!('deliveredAtISO' in data) || data.deliveredAtISO is string)
+        && (!('deliveredByOperatorName' in data) || data.deliveredByOperatorName is string)
         && (!('documentContentSummary' in data) || (data.documentContentSummary is string && data.documentContentSummary.size() <= 4000))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -647,38 +656,63 @@ service cloud.firestore {
           'issuingAuthority', 'issueDate', 'sha256Checksum', 'status', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'folio', 'verificationCode', 'documentId', 'officeRecordId', 'title', 'category',
-          'issuingAuthority', 'issueDate', 'sha256Checksum', 'status',
+          'folio', 'documentNumber', 'identificationMode',
+          'verificationCode', 'documentId', 'officeRecordId', 'title', 'category',
+          'issuingAuthority', 'issueDate', 'expiresAtISO', 'validityMode',
+          'validitySummary', 'formattedIssueDate', 'formattedExpirationDate',
+          'sha256Checksum', 'status',
           'statusReason', 'statusChangedAtISO', 'documentKind',
           'replacesFolio', 'replacedByFolio', 'replacedByDocumentId', 'updatedAt'
         ])
-        && isValidId(data.folio) && data.folio.size() >= 3 && data.folio.size() <= 64
+        && data.folio is string && data.folio.size() <= 64
+        && (
+          (isValidId(data.folio) && data.folio.size() >= 3) ||
+          (data.folio == '' && ('documentNumber' in data) && data.documentNumber is string && data.documentNumber.size() >= 2 && data.documentNumber.size() <= 64)
+        )
+        && (!('documentNumber' in data) || (data.documentNumber is string && data.documentNumber.size() <= 64))
+        && (!('identificationMode' in data) || data.identificationMode in ['folio_only', 'document_number_only', 'both'])
         && isValidId(data.verificationCode) && data.verificationCode.size() >= 4 && data.verificationCode.size() <= 64
         && isValidId(data.documentId)
-        && (!('officeRecordId' in data) || (data.officeRecordId is string && data.officeRecordId.size() <= 128))
+        && (!('officeRecordId' in data) || data.officeRecordId is string)
         && data.title is string && data.title.size() >= 2 && data.title.size() <= 200
         && data.category is string && data.category.size() >= 2 && data.category.size() <= 64
         && data.issuingAuthority is string && data.issuingAuthority.size() >= 2 && data.issuingAuthority.size() <= 160
         && data.issueDate is string && data.issueDate.size() >= 4 && data.issueDate.size() <= 40
+        && (!('expiresAtISO' in data) || data.expiresAtISO is string)
+        && (!('validityMode' in data) || data.validityMode in ['indefinite', 'days', 'months', 'years', 'specific_date'])
+        && (!('validitySummary' in data) || data.validitySummary is string)
+        && (!('formattedIssueDate' in data) || data.formattedIssueDate is string)
+        && (!('formattedExpirationDate' in data) || data.formattedExpirationDate is string)
         && data.sha256Checksum is string && data.sha256Checksum.size() <= 128
         && data.status in ['active', 'revoked', 'superseded']
         && (!('statusReason' in data) || (data.statusReason is string && data.statusReason.size() <= 400))
-        && (!('statusChangedAtISO' in data) || (data.statusChangedAtISO is string && data.statusChangedAtISO.size() <= 40))
+        && (!('statusChangedAtISO' in data) || data.statusChangedAtISO is string)
         && (!('documentKind' in data) || data.documentKind in ['conventional', 'downloadable', 'institutional'])
-        && (!('replacesFolio' in data) || (data.replacesFolio is string && data.replacesFolio.size() <= 64))
-        && (!('replacedByFolio' in data) || (data.replacedByFolio is string && data.replacedByFolio.size() <= 64))
-        && (!('replacedByDocumentId' in data) || (data.replacedByDocumentId is string && data.replacedByDocumentId.size() <= 128))
+        && (!('replacesFolio' in data) || data.replacesFolio is string)
+        && (!('replacedByFolio' in data) || data.replacedByFolio is string)
+        && (!('replacedByDocumentId' in data) || data.replacedByDocumentId is string)
         && data.updatedAt is timestamp;
     }
 
-    function isValidDocumentVerification(data, folio) {
+    function isValidDocumentVerification(data, lookupId) {
       return isValidDocumentVerificationBase(data)
-        && data.folio == folio;
+        && (
+          (data.folio != '' && data.folio == lookupId) ||
+          (data.folio == '' && data.documentId == lookupId)
+        );
     }
 
     function isValidDocumentVerificationCode(data, verificationCode) {
       return isValidDocumentVerificationBase(data)
         && data.verificationCode.upper() == verificationCode;
+    }
+
+    function isValidDocumentVerificationNumber(data, docNumKey) {
+      return isValidDocumentVerificationBase(data)
+        && 'documentNumber' in data
+        && data.documentNumber is string
+        && data.documentNumber.size() >= 2
+        && data.documentNumber.size() <= 64;
     }
 
     function isValidDocumentaryOfficeRecord(data, recordId) {
@@ -687,11 +721,12 @@ service cloud.firestore {
           'issuingAuthority', 'status', 'notes', 'handledByUid', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'recordId', 'folio', 'recordType', 'linkedDocumentId', 'subject',
+          'recordId', 'folio', 'documentNumber', 'recordType', 'linkedDocumentId', 'subject',
           'issuingAuthority', 'status', 'notes', 'handledByUid', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.recordId) && data.recordId == recordId
-        && data.folio is string && data.folio.size() >= 3 && data.folio.size() <= 64
+        && data.folio is string && data.folio.size() >= 2 && data.folio.size() <= 64
+        && (!('documentNumber' in data) || (data.documentNumber is string && data.documentNumber.size() <= 64))
         && data.recordType in ['registration', 'issuance', 'certification', 'custody_transfer', 'verification_audit']
         && data.linkedDocumentId is string && data.linkedDocumentId.size() <= 128
         && data.subject is string && data.subject.size() >= 2 && data.subject.size() <= 220
@@ -1288,6 +1323,32 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidDocServiceInstitutionalEffects(cfg) {
+      return cfg is map
+        && cfg.keys().hasAll([
+          'mode', 'grantStatusIds', 'triggerEvent', 'requiresPriorApproval',
+          'reversalPolicy', 'allowOnReissue', 'allowedGrantApproverCategories',
+          'allowedGrantApproverAdminUids'
+        ])
+        && cfg.keys().hasOnly([
+          'mode', 'grantStatusIds', 'triggerEvent', 'requiresPriorApproval',
+          'reversalPolicy', 'allowOnReissue', 'allowedGrantApproverCategories',
+          'allowedGrantApproverAdminUids', 'notes'
+        ])
+        && cfg.mode in ['none', 'grant_statuses']
+        && cfg.grantStatusIds is list && cfg.grantStatusIds.size() <= 10
+        && (cfg.grantStatusIds.size() == 0 || cfg.grantStatusIds[0] is string)
+        && cfg.triggerEvent in ['document_issued', 'application_approved', 'either']
+        && cfg.requiresPriorApproval is bool
+        && cfg.reversalPolicy in ['status_default', 'keep_history_and_revoke', 'flag_review', 'keep_active']
+        && cfg.allowOnReissue is bool
+        && cfg.allowedGrantApproverCategories is list && cfg.allowedGrantApproverCategories.size() <= 5
+        && (cfg.allowedGrantApproverCategories.size() == 0 || cfg.allowedGrantApproverCategories[0] is string)
+        && cfg.allowedGrantApproverAdminUids is list && cfg.allowedGrantApproverAdminUids.size() <= 30
+        && (cfg.allowedGrantApproverAdminUids.size() == 0 || cfg.allowedGrantApproverAdminUids[0] is string)
+        && (!('notes' in cfg) || (cfg.notes is string && cfg.notes.size() <= 500));
+    }
+
     function isValidDocumentService(data, serviceId) {
       return data.keys().hasAll([
           'serviceId', 'code', 'name', 'category', 'shortDescription', 'eyebrow',
@@ -1304,8 +1365,9 @@ service cloud.firestore {
           'ctaLabel', 'visibilityScope', 'locations', 'allowedAccountCategories', 'requiredStatusIds',
           'status', 'generalRules', 'issuerEntityId', 'issuerEntityName',
           'issuerAuthorityId', 'issuerAuthorityName', 'issuerAuthorityTitle',
-          'requiresForm', 'formFields', 'formSections', 'folioConfig',
-          'templateConfig', 'emissionConfig',
+          'requiresForm', 'formFields', 'formSections', 'identificationMode', 'folioConfig',
+          'documentNumberConfig', 'dateConfig', 'validityConfig',
+          'templateConfig', 'emissionConfig', 'institutionalEffects',
           'servicePermissions', 'migratedFromLegacyServiceId', 'archivedAtISO', 'archivedByUid',
           'orderIndex', 'createdByUid', 'updatedByUid', 'createdAt', 'updatedAt'
         ])
@@ -1326,22 +1388,27 @@ service cloud.firestore {
         && (!('requiredStatusIds' in data) || (data.requiredStatusIds is list && data.requiredStatusIds.size() <= 15 && (data.requiredStatusIds.size() == 0 || data.requiredStatusIds[0] is string)))
         && data.status in ['created', 'configured', 'enabled', 'published', 'disabled', 'archived']
         && data.generalRules is string && data.generalRules.size() <= 2000
-        && data.issuerEntityId is string && data.issuerEntityId.size() <= 128
-        && data.issuerEntityName is string && data.issuerEntityName.size() <= 180
-        && data.issuerAuthorityId is string && data.issuerAuthorityId.size() <= 128
-        && data.issuerAuthorityName is string && data.issuerAuthorityName.size() <= 180
-        && data.issuerAuthorityTitle is string && data.issuerAuthorityTitle.size() <= 160
+        && data.issuerEntityId is string
+        && data.issuerEntityName is string
+        && data.issuerAuthorityId is string
+        && data.issuerAuthorityName is string
+        && data.issuerAuthorityTitle is string
         && data.requiresForm is bool
         && data.formFields is list && data.formFields.size() <= 60
         && (data.formFields.size() == 0 || data.formFields[0] is map)
         && (!('formSections' in data) || (data.formSections is list && data.formSections.size() <= 20 && (data.formSections.size() == 0 || data.formSections[0] is map)))
+        && (!('identificationMode' in data) || data.identificationMode in ['folio_only', 'document_number_only', 'both'])
         && (!('folioConfig' in data) || data.folioConfig is map)
+        && (!('documentNumberConfig' in data) || data.documentNumberConfig is map)
+        && (!('dateConfig' in data) || data.dateConfig is map)
+        && (!('validityConfig' in data) || data.validityConfig is map)
         && data.templateConfig is map
         && data.emissionConfig is map
+        && (!('institutionalEffects' in data) || isValidDocServiceInstitutionalEffects(data.institutionalEffects))
         && data.servicePermissions is map
-        && (!('migratedFromLegacyServiceId' in data) || (data.migratedFromLegacyServiceId is string && data.migratedFromLegacyServiceId.size() <= 128))
-        && (!('archivedAtISO' in data) || (data.archivedAtISO is string && data.archivedAtISO.size() <= 40))
-        && (!('archivedByUid' in data) || (data.archivedByUid is string && data.archivedByUid.size() <= 128))
+        && (!('migratedFromLegacyServiceId' in data) || data.migratedFromLegacyServiceId is string)
+        && (!('archivedAtISO' in data) || data.archivedAtISO is string)
+        && (!('archivedByUid' in data) || data.archivedByUid is string)
         && data.orderIndex is number
         && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
         && data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128
@@ -1351,13 +1418,19 @@ service cloud.firestore {
 
     function isValidDocumentCounter(data, counterId) {
       return data.keys().hasAll(['serviceId', 'prefix', 'counter', 'year', 'updatedByUid', 'updatedAtISO'])
-        && data.keys().hasOnly(['serviceId', 'prefix', 'counter', 'year', 'updatedByUid', 'updatedAtISO'])
+        && data.keys().hasOnly(['serviceId', 'prefix', 'counter', 'year', 'periodKey', 'resetPolicy', 'updatedByUid', 'updatedAtISO'])
         && isValidId(data.serviceId) && data.serviceId == counterId
         && data.prefix is string && data.prefix.size() >= 1 && data.prefix.size() <= 48
         && data.counter is int && data.counter >= 0
         && data.year is int && data.year >= 2000 && data.year <= 2200
+        && (!('periodKey' in data) || (data.periodKey is string && data.periodKey.size() <= 24))
+        && (!('resetPolicy' in data) || data.resetPolicy in ['never', 'annual', 'monthly'])
         && data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128
         && data.updatedAtISO is string && data.updatedAtISO.size() <= 40;
+    }
+
+    function isValidDocumentNumberCounter(data, counterId) {
+      return isValidDocumentCounter(data, counterId);
     }
 
     function isValidDownloadableDocument(data, docId) {
@@ -1399,11 +1472,11 @@ service cloud.firestore {
         && data.targetPageLabel is string && data.targetPageLabel.size() <= 120
         && data.targetSubpageKey is string && data.targetSubpageKey.size() <= 80
         && data.targetSubpageLabel is string && data.targetSubpageLabel.size() <= 120
-        && data.issuerEntityId is string && data.issuerEntityId.size() <= 128
-        && data.issuerEntityName is string && data.issuerEntityName.size() <= 180
-        && data.issuerAuthorityId is string && data.issuerAuthorityId.size() <= 128
-        && data.issuerAuthorityName is string && data.issuerAuthorityName.size() <= 180
-        && data.issuerAuthorityTitle is string && data.issuerAuthorityTitle.size() <= 160
+        && data.issuerEntityId is string
+        && data.issuerEntityName is string
+        && data.issuerAuthorityId is string
+        && data.issuerAuthorityName is string
+        && data.issuerAuthorityTitle is string
         && data.templateConfig is map
         && (data.uploadedPdfMeta == null || data.uploadedPdfMeta is map)
         && data.fileUrl is string && data.fileUrl.size() <= 2048
@@ -1411,18 +1484,18 @@ service cloud.firestore {
         && data.inlineBlobDocId is string && data.inlineBlobDocId.size() <= 128
         && (data.renderedSnapshot == null || data.renderedSnapshot is map)
         && data.isPublic is bool
-        && (!('replacesDocumentId' in data) || (data.replacesDocumentId is string && data.replacesDocumentId.size() <= 128))
-        && (!('replacesFolio' in data) || (data.replacesFolio is string && data.replacesFolio.size() <= 64))
-        && (!('replacedByDocumentId' in data) || (data.replacedByDocumentId is string && data.replacedByDocumentId.size() <= 128))
-        && (!('replacedByFolio' in data) || (data.replacedByFolio is string && data.replacedByFolio.size() <= 64))
-        && (!('supersededAtISO' in data) || (data.supersededAtISO is string && data.supersededAtISO.size() <= 40))
-        && (!('supersededByUid' in data) || (data.supersededByUid is string && data.supersededByUid.size() <= 128))
-        && (!('issuedAtISO' in data) || (data.issuedAtISO is string && data.issuedAtISO.size() <= 40))
-        && (!('issueDate' in data) || (data.issueDate is string && data.issueDate.size() <= 40))
-        && (!('issuedByUid' in data) || (data.issuedByUid is string && data.issuedByUid.size() <= 128))
-        && (!('issuedByName' in data) || (data.issuedByName is string && data.issuedByName.size() <= 120))
-        && (!('issuedByEmail' in data) || (data.issuedByEmail is string && data.issuedByEmail.size() <= 254))
-        && (!('officeRecordId' in data) || (data.officeRecordId is string && data.officeRecordId.size() <= 128))
+        && (!('replacesDocumentId' in data) || data.replacesDocumentId is string)
+        && (!('replacesFolio' in data) || data.replacesFolio is string)
+        && (!('replacedByDocumentId' in data) || data.replacedByDocumentId is string)
+        && (!('replacedByFolio' in data) || data.replacedByFolio is string)
+        && (!('supersededAtISO' in data) || data.supersededAtISO is string)
+        && (!('supersededByUid' in data) || data.supersededByUid is string)
+        && (!('issuedAtISO' in data) || data.issuedAtISO is string)
+        && (!('issueDate' in data) || data.issueDate is string)
+        && (!('issuedByUid' in data) || data.issuedByUid is string)
+        && (!('issuedByName' in data) || data.issuedByName is string)
+        && (!('issuedByEmail' in data) || data.issuedByEmail is string)
+        && (!('officeRecordId' in data) || data.officeRecordId is string)
         && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
         && data.createdByEmail is string && data.createdByEmail.size() >= 3 && data.createdByEmail.size() <= 254
         && data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128
@@ -1545,15 +1618,15 @@ service cloud.firestore {
         && data.targetSubpageKey is string && data.targetSubpageKey.size() <= 80
         && data.targetSubpageLabel is string && data.targetSubpageLabel.size() <= 120
         && data.officeRecordId is string && data.officeRecordId.size() <= 128
-        && (!('replacesDocumentId' in data) || (data.replacesDocumentId is string && data.replacesDocumentId.size() <= 128))
-        && (!('replacesFolio' in data) || (data.replacesFolio is string && data.replacesFolio.size() <= 64))
-        && (!('replacedByDocumentId' in data) || (data.replacedByDocumentId is string && data.replacedByDocumentId.size() <= 128))
-        && (!('replacedByFolio' in data) || (data.replacedByFolio is string && data.replacedByFolio.size() <= 64))
-        && (!('legacyOrigin' in data) || (data.legacyOrigin is string && data.legacyOrigin.size() <= 48))
-        && (!('legacyOriginId' in data) || (data.legacyOriginId is string && data.legacyOriginId.size() <= 128))
-        && (!('publishedAtISO' in data) || (data.publishedAtISO is string && data.publishedAtISO.size() <= 40))
-        && (!('publishedByUid' in data) || (data.publishedByUid is string && data.publishedByUid.size() <= 128))
-        && (!('publishedByName' in data) || (data.publishedByName is string && data.publishedByName.size() <= 120))
+        && (!('replacesDocumentId' in data) || data.replacesDocumentId is string)
+        && (!('replacesFolio' in data) || data.replacesFolio is string)
+        && (!('replacedByDocumentId' in data) || data.replacedByDocumentId is string)
+        && (!('replacedByFolio' in data) || data.replacedByFolio is string)
+        && (!('legacyOrigin' in data) || data.legacyOrigin is string)
+        && (!('legacyOriginId' in data) || data.legacyOriginId is string)
+        && (!('publishedAtISO' in data) || data.publishedAtISO is string)
+        && (!('publishedByUid' in data) || data.publishedByUid is string)
+        && (!('publishedByName' in data) || data.publishedByName is string)
         && data.changeHistory is list && data.changeHistory.size() <= 100
         && (data.changeHistory.size() == 0 || data.changeHistory[0] is map)
         && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
@@ -1918,10 +1991,10 @@ service cloud.firestore {
     match /citizens/{citizenId} {
       allow get: if isValidId(citizenId) && (
         (isVerified() && existing().uid == request.auth.uid) ||
-        hasModule('applications') || hasModule('registry') || hasModule('statuses')
+        hasModule('applications') || hasModule('registry') || hasModule('statuses') || hasModule('documents') || hasModule('documentary_office')
       );
       allow list: if (isVerified() && resource.data.uid == request.auth.uid) ||
-        hasModule('applications') || hasModule('registry') || hasModule('statuses');
+        hasModule('applications') || hasModule('registry') || hasModule('statuses') || hasModule('documents') || hasModule('documentary_office');
 
       allow create: if isValidId(citizenId)
         && (hasModule('applications') || hasModule('registry'))
@@ -1930,12 +2003,26 @@ service cloud.firestore {
         && incoming().updatedAt == request.time;
 
       allow update: if isValidId(citizenId)
-        && (hasModule('applications') || hasModule('registry') || hasModule('statuses'))
         && isValidCitizenRecord(incoming(), citizenId)
         && incoming().citizenId == existing().citizenId
         && incoming().uid == existing().uid
         && incoming().approvedAt == existing().approvedAt
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (
+          (hasModule('applications') || hasModule('registry') || hasModule('statuses')) ||
+          (
+            (hasModule('documents') || hasModule('documentary_office'))
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'institutionalStatusId', 'institutionalStatusLabel', 'updatedAt'
+            ])
+            && incoming().registryNumber == existing().registryNumber
+            && incoming().verifiedFullName == existing().verifiedFullName
+            && incoming().affiliationCategory == existing().affiliationCategory
+            && incoming().titlesOrRanks == existing().titlesOrRanks
+            && incoming().isPubliclyListed == existing().isPubliclyListed
+            && incoming().approvedByUid == existing().approvedByUid
+          )
+        );
 
       allow delete: if false;
     }
@@ -2102,45 +2189,44 @@ service cloud.firestore {
         canAccessMemberDocTier(resource.data.accessTier) ||
         hasModule('documents') || hasModule('documentary_office') || hasModule('registry');
 
-      allow create: if isValidId(documentId)
+      allow create, update: if isValidId(documentId)
         && (hasModule('documents') || hasModule('documentary_office'))
         && isValidDocumentRecord(incoming(), documentId)
         && incoming().accessTier != 'public'
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
-
-      allow update: if isValidId(documentId)
-        && (hasModule('documents') || hasModule('documentary_office'))
-        && isValidDocumentRecord(incoming(), documentId)
-        && incoming().accessTier != 'public'
-        && incoming().documentId == existing().documentId
-        && incoming().folio == existing().folio
-        && incoming().verificationCode == existing().verificationCode
-        && incoming().sha256Checksum == existing().sha256Checksum
-        && incoming().issuedByUid == existing().issuedByUid
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (
+          (resource == null && incoming().createdAt == request.time) ||
+          (
+            resource != null
+            && incoming().documentId == existing().documentId
+            && incoming().folio == existing().folio
+            && (!('documentNumber' in existing()) || (('documentNumber' in incoming()) && incoming().documentNumber == existing().documentNumber))
+            && incoming().verificationCode == existing().verificationCode
+            && incoming().sha256Checksum == existing().sha256Checksum
+            && incoming().issuedByUid == existing().issuedByUid
+            && incoming().createdAt == existing().createdAt
+          )
+        );
 
       allow delete: if false;
     }
 
-    // 13. Public Document Verifications (Zero PII, single get by exact folio)
+    // 13. Public Document Verifications (Zero PII, single get by exact folio or documentId)
     match /documentVerifications/{folio} {
       allow get: if isValidId(folio);
       allow list: if isAnyAdmin();
 
-      allow create: if isValidId(folio)
+      allow create, update: if isValidId(folio)
         && hasAnyModule3('documents', 'documentary_office', 'laws')
         && isValidDocumentVerification(incoming(), folio)
-        && incoming().updatedAt == request.time;
-
-      allow update: if isValidId(folio)
-        && hasAnyModule3('documents', 'documentary_office', 'laws')
-        && existing().status != 'superseded'
-        && isValidDocumentVerification(incoming(), folio)
-        && incoming().folio == existing().folio
-        && incoming().documentId == existing().documentId
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (
+          resource == null || (
+            existing().status != 'superseded'
+            && incoming().folio == existing().folio
+            && incoming().documentId == existing().documentId
+          )
+        );
 
       allow delete: if false;
     }
@@ -2150,18 +2236,37 @@ service cloud.firestore {
       allow get: if isValidId(verificationCode);
       allow list: if false;
 
-      allow create: if isValidId(verificationCode)
+      allow create, update: if isValidId(verificationCode)
         && hasAnyModule3('documents', 'documentary_office', 'laws')
         && isValidDocumentVerificationCode(incoming(), verificationCode)
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (
+          resource == null || (
+            existing().status != 'superseded'
+            && incoming().folio == existing().folio
+            && incoming().documentId == existing().documentId
+          )
+        );
 
-      allow update: if isValidId(verificationCode)
+      allow delete: if false;
+    }
+
+    // 13C. Public Document Verification Number Index (Zero PII, single get by normalized DOCNUM key)
+    match /documentVerificationNumbers/{docNumKey} {
+      allow get: if isValidId(docNumKey);
+      allow list: if isAnyAdmin();
+
+      allow create, update: if isValidId(docNumKey)
         && hasAnyModule3('documents', 'documentary_office', 'laws')
-        && existing().status != 'superseded'
-        && isValidDocumentVerificationCode(incoming(), verificationCode)
-        && incoming().folio == existing().folio
-        && incoming().documentId == existing().documentId
-        && incoming().updatedAt == request.time;
+        && isValidDocumentVerificationNumber(incoming(), docNumKey)
+        && incoming().updatedAt == request.time
+        && (
+          resource == null || (
+            existing().status != 'superseded'
+            && incoming().documentNumber == existing().documentNumber
+            && incoming().documentId == existing().documentId
+          )
+        );
 
       allow delete: if false;
     }
@@ -2581,18 +2686,31 @@ service cloud.firestore {
         (isVerified() && resource.data.status == 'published' && resource.data.visibilityScope == 'member_only') ||
         hasModule('documents') || hasModule('applications') || isAnyAdmin();
 
-      allow create: if isValidId(serviceId)
+      allow create, update: if isValidId(serviceId)
         && hasGranular('manageDocumentServices', 'documents')
         && isValidDocumentService(incoming(), serviceId)
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
-
-      allow update: if isValidId(serviceId)
-        && hasGranular('manageDocumentServices', 'documents')
-        && isValidDocumentService(incoming(), serviceId)
-        && incoming().serviceId == existing().serviceId
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (
+          (
+            resource == null
+            && incoming().createdAt == request.time
+            && (
+              hasModule('statuses') || isMasterAdmin() ||
+              !('institutionalEffects' in incoming()) ||
+              incoming().institutionalEffects.mode == 'none'
+            )
+          ) || (
+            resource != null
+            && incoming().serviceId == existing().serviceId
+            && incoming().createdAt == existing().createdAt
+            && (
+              hasModule('statuses') || isMasterAdmin() ||
+              (!('institutionalEffects' in incoming()) && !('institutionalEffects' in existing())) ||
+              ('institutionalEffects' in incoming() && 'institutionalEffects' in existing() && incoming().institutionalEffects == existing().institutionalEffects) ||
+              ('institutionalEffects' in incoming() && incoming().institutionalEffects.mode == 'none' && (!('institutionalEffects' in existing()) || existing().institutionalEffects.mode == 'none'))
+            )
+          )
+        );
 
       allow delete: if isValidId(serviceId)
         && (hasGranular('manageDocumentServices', 'documents') || isMasterAdmin())
@@ -2606,6 +2724,17 @@ service cloud.firestore {
       allow create, update: if isValidId(counterId)
         && (hasModule('documents') || hasModule('documentary_office'))
         && isValidDocumentCounter(incoming(), counterId);
+
+      allow delete: if false;
+    }
+
+    // 26B. Documentación — Contadores Atómicos Independientes de Números de Documento
+    match /documentNumberCounters/{counterId} {
+      allow get, list: if hasModule('documents') || hasModule('documentary_office');
+
+      allow create, update: if isValidId(counterId)
+        && (hasModule('documents') || hasModule('documentary_office'))
+        && isValidDocumentNumberCounter(incoming(), counterId);
 
       allow delete: if false;
     }

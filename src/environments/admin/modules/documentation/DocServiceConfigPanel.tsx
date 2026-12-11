@@ -23,6 +23,32 @@ import {
   formatFolioFromConfig,
   normalizeTemplatePages,
 } from '../../../../lib/documentUtils/documentRenderer';
+import {
+  DOCUMENT_DATE_PRESETS,
+  DOCUMENT_IDENTIFICATION_MODE_LABELS,
+  DOCUMENT_NUMBER_RESET_LABELS,
+  DOCUMENT_VALIDITY_MODE_LABELS,
+  INSTITUTIONAL_TIMEZONE_OPTIONS,
+  buildDocumentNumberPatternFromParts,
+  buildFolioPatternFromParts,
+  computeDocumentExpirationDate,
+  createDefaultDateConfig,
+  createDefaultDocumentNumberConfig,
+  createDefaultValidityConfig,
+  formatDocumentNumberFromConfig,
+  formatIsoDateWithConfig,
+  formatValiditySummary,
+  getPatternForDateConfig,
+  getServerTodayIsoInTimezone,
+  normalizeDateConfig,
+  normalizeDocumentNumberConfig,
+  normalizeDocumentValidityConfig,
+  normalizeIdentificationMode,
+  resolveExpirationVariableDisplay,
+  serviceUsesDocumentNumber,
+  serviceUsesFolio,
+  validateDateFormatPattern,
+} from '../../../../lib/documentUtils/documentFormats';
 import { isIssuingResourceCurrentlyUsable } from '../../../../lib/firebase/services/centroFirmasHelperBridge';
 import {
   DOC_EMISSION_MODE_LABELS,
@@ -30,6 +56,9 @@ import {
   saveDocumentServiceConfig,
 } from '../../../../lib/firebase/services/documentationService';
 import { fetchAllInstitutionalStatuses } from '../../../../lib/firebase/services/adminService';
+import {
+  normalizeServiceInstitutionalEffects,
+} from '../../../../lib/statusRules';
 import type {
   AdminCategory,
   AdminRegistryRecord,
@@ -37,9 +66,19 @@ import type {
   DocServiceStatus,
   DocumentAccessTier,
   DocumentCategory,
+  DocumentDateConfig,
+  DocumentDateFormatPreset,
   DocumentFolioConfig,
+  DocumentIdentificationMode,
+  DocumentNumberConfig,
+  DocumentNumberResetPolicy,
+  DocumentServiceInstitutionalTriggerEvent,
   DocumentServiceRecord,
+  DocumentServiceReversalPolicy,
+  DocumentValidityConfig,
+  DocumentValidityMode,
   GraphicSignatureRecord,
+  IndefiniteExpirationDisplayMode,
   InstitutionalSealRecord,
   InstitutionalStatusRecord,
   IssuingActorRecord,
@@ -57,6 +96,7 @@ interface DocServiceConfigPanelProps {
   actorUid: string;
   actorEmail: string;
   canManageService: boolean;
+  canConfigureInstitutionalEffects?: boolean;
   onBack: () => void;
   onSaved: () => Promise<void>;
 }
@@ -82,9 +122,12 @@ function buildInitialDraft(service: DocumentServiceRecord): DocumentServiceRecor
   const cloned = JSON.parse(JSON.stringify(service)) as DocumentServiceRecord;
   const pages = normalizeTemplatePages(cloned.templateConfig);
   const categories = normalizeServiceCategories(cloned);
-  const folioCfg =
-    cloned.folioConfig ||
-    createDefaultFolioConfig(cloned.emissionConfig?.folioPrefix || cloned.code || 'UNX-DOC');
+  const folioCfg: DocumentFolioConfig = {
+    ...createDefaultFolioConfig(
+      cloned.emissionConfig?.folioPrefix || cloned.code || 'UNX-DOC',
+    ),
+    ...(cloned.folioConfig || {}),
+  };
 
   return {
     ...cloned,
@@ -93,7 +136,17 @@ function buildInitialDraft(service: DocumentServiceRecord): DocumentServiceRecor
       ? cloned.requiredStatusIds
       : [],
     formSections: Array.isArray(cloned.formSections) ? cloned.formSections : [],
+    identificationMode: normalizeIdentificationMode(cloned.identificationMode),
     folioConfig: folioCfg,
+    documentNumberConfig: normalizeDocumentNumberConfig(
+      cloned.documentNumberConfig,
+      'U',
+    ),
+    dateConfig: normalizeDateConfig(cloned.dateConfig),
+    validityConfig: normalizeDocumentValidityConfig(cloned.validityConfig),
+    institutionalEffects: normalizeServiceInstitutionalEffects(
+      cloned.institutionalEffects,
+    ),
     templateConfig: {
       ...cloned.templateConfig,
       pages,
@@ -115,6 +168,7 @@ export function DocServiceConfigPanel({
   actorUid,
   actorEmail,
   canManageService,
+  canConfigureInstitutionalEffects = false,
   onBack,
   onSaved,
 }: DocServiceConfigPanelProps) {
@@ -202,7 +256,10 @@ export function DocServiceConfigPanel({
     categoriesForResourceCheck,
   ]);
 
-  const updateFolioConfig = (patch: Partial<DocumentFolioConfig>) => {
+  const updateFolioConfig = (
+    patch: Partial<DocumentFolioConfig>,
+    rebuildPatternFromParts = false,
+  ) => {
     setDraft((prev) => {
       const current =
         prev.folioConfig ||
@@ -210,6 +267,13 @@ export function DocServiceConfigPanel({
           prev.emissionConfig?.folioPrefix || prev.code || 'UNX-DOC',
         );
       const nextFolio: DocumentFolioConfig = { ...current, ...patch };
+      if (rebuildPatternFromParts) {
+        nextFolio.pattern = buildFolioPatternFromParts({
+          additionalText: nextFolio.additionalText,
+          includeYear: nextFolio.includeYear,
+          separator: nextFolio.separator,
+        });
+      }
       return {
         ...prev,
         folioConfig: nextFolio,
@@ -221,12 +285,76 @@ export function DocServiceConfigPanel({
     });
   };
 
+  const updateDocNumberConfig = (
+    patch: Partial<DocumentNumberConfig>,
+    rebuildPattern = false,
+  ) => {
+    setDraft((prev) => {
+      const current = normalizeDocumentNumberConfig(prev.documentNumberConfig, 'U');
+      const nextCfg: DocumentNumberConfig = {
+        ...current,
+        ...patch,
+      };
+      if (rebuildPattern) {
+        nextCfg.pattern = buildDocumentNumberPatternFromParts({
+          additionalText: nextCfg.additionalText,
+          includeYear: current.pattern.includes('{YYYY}'),
+        });
+      }
+      return {
+        ...prev,
+        documentNumberConfig: nextCfg,
+      };
+    });
+  };
+
+  const updateDateConfig = (patch: Partial<DocumentDateConfig>) => {
+    setDraft((prev) => ({
+      ...prev,
+      dateConfig: normalizeDateConfig({
+        ...(prev.dateConfig || createDefaultDateConfig()),
+        ...patch,
+      }),
+    }));
+  };
+
+  const updateValidityConfig = (patch: Partial<DocumentValidityConfig>) => {
+    setDraft((prev) => ({
+      ...prev,
+      validityConfig: {
+        ...(prev.validityConfig || createDefaultValidityConfig()),
+        ...patch,
+      },
+    }));
+  };
+
   const handleSave = async () => {
     setErrorMsg(null);
     setFeedbackMsg(null);
     if (selectedCategories.length === 0) {
       setErrorMsg(
         'Debe asignar al menos una categoría documental oficial en la pestaña A. General.',
+      );
+      setActiveTab('general');
+      return;
+    }
+    const effectiveMode = normalizeIdentificationMode(draft.identificationMode);
+    if (
+      serviceUsesDocumentNumber(effectiveMode) &&
+      !(draft.documentNumberConfig?.prefix || '').trim()
+    ) {
+      setErrorMsg(
+        'Cuando el servicio utiliza número de documento alfanumérico debe configurar un prefijo (ej. U, DUC).',
+      );
+      setActiveTab('general');
+      return;
+    }
+    const datePatternCheck = validateDateFormatPattern(
+      getPatternForDateConfig(draft.dateConfig),
+    );
+    if (!datePatternCheck.valid) {
+      setErrorMsg(
+        datePatternCheck.reason || 'El formato personalizado de fecha no es válido.',
       );
       setActiveTab('general');
       return;
@@ -247,7 +375,26 @@ export function DocServiceConfigPanel({
 
     setSaving(true);
     try {
-      await saveDocumentServiceConfig(service, draft, actorUid, actorEmail);
+      const normalizedDraftEffects = normalizeServiceInstitutionalEffects(
+        draft.institutionalEffects,
+      );
+      const normalizedOrigEffects = normalizeServiceInstitutionalEffects(
+        service.institutionalEffects,
+      );
+      const effectsChanged =
+        JSON.stringify(normalizedDraftEffects) !== JSON.stringify(normalizedOrigEffects);
+
+      // Si el operador no tiene permiso de Estados Institucionales o no modificó los efectos,
+      // omitimos institutionalEffects del patch para no bloquear ediciones ordinarias del servicio.
+      const patchToSave: Partial<DocumentServiceRecord> = {
+        ...draft,
+        institutionalEffects:
+          canConfigureInstitutionalEffects && effectsChanged
+            ? normalizedDraftEffects
+            : undefined,
+      };
+
+      await saveDocumentServiceConfig(service, patchToSave, actorUid, actorEmail);
       setFeedbackMsg(
         'Configuración del servicio documental guardada correctamente.',
       );
@@ -567,111 +714,660 @@ export function DocServiceConfigPanel({
             </div>
           </div>
 
-          {/* 4. Configuración de Folios */}
-          <div className="border border-hairline bg-canvas p-4 rounded-sm space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-2">
-              <div>
-                <div className="text-xs font-bold uppercase tracking-[0.08em] text-navy-deep">
-                  4. Foliado oficial automático (servidor)
+          {/* 4. Modalidad de identificación documental */}
+          {(() => {
+            const idMode = normalizeIdentificationMode(draft.identificationMode);
+            const usesFolio = serviceUsesFolio(idMode);
+            const usesDocNum = serviceUsesDocumentNumber(idMode);
+            const docNumCfg = normalizeDocumentNumberConfig(
+              draft.documentNumberConfig,
+              'U',
+            );
+            const dateCfg = draft.dateConfig || createDefaultDateConfig();
+            const activeDatePattern = getPatternForDateConfig(dateCfg);
+            const dateSyntaxEval = validateDateFormatPattern(activeDatePattern);
+            const validityCfg = draft.validityConfig || createDefaultValidityConfig();
+            const previewStartDate = getServerTodayIsoInTimezone(validityCfg.timezone);
+            const previewExpEval = computeDocumentExpirationDate({
+              startDateISO: previewStartDate,
+              config: validityCfg,
+              specificExpirationDateISO:
+                validityCfg.mode === 'specific_date' ? previewStartDate : undefined,
+            });
+            const previewExpIso = previewExpEval.valid ? previewExpEval.expiresAtISO : '';
+            const previewValiditySummary = formatValiditySummary(
+              validityCfg,
+              previewExpIso,
+              dateCfg,
+            );
+            const previewExpirationDisplay = resolveExpirationVariableDisplay(
+              previewExpIso,
+              validityCfg,
+              dateCfg,
+            );
+
+            return (
+              <div className="space-y-4">
+                <div className="border border-hairline bg-canvas p-4 rounded-sm space-y-3">
+                  <div className="border-b border-hairline pb-2">
+                    <div className="text-xs font-bold uppercase tracking-[0.08em] text-navy-deep">
+                      4. Modalidad de identificación documental
+                    </div>
+                    <p className="text-xs text-ink-muted mt-0.5">
+                      Elija si este servicio emite documentos con folio institucional, número de documento alfanumérico o ambos identificadores.
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                    {(
+                      [
+                        {
+                          mode: 'folio_only',
+                          desc: 'Emite únicamente con folio consecutivo oficial (ej. UNIFEXIA-2039-00001).',
+                        },
+                        {
+                          mode: 'document_number_only',
+                          desc: 'Emite únicamente con número de documento alfanumérico (ej. U 3344478, DUC 62937393).',
+                        },
+                        {
+                          mode: 'both',
+                          desc: 'Asigna de forma independiente tanto folio oficial como número de documento.',
+                        },
+                      ] as const
+                    ).map((opt) => {
+                      const active = idMode === opt.mode;
+                      return (
+                        <label
+                          key={opt.mode}
+                          className={`flex items-start gap-2 border p-3 rounded-sm cursor-pointer ${
+                            active
+                              ? 'border-sovereign-blue bg-surface text-navy-deep font-semibold'
+                              : 'border-hairline bg-surface text-ink'
+                          }`}
+                        >
+                          <input
+                            type="radio"
+                            name="doc-identification-mode"
+                            checked={active}
+                            onChange={() =>
+                              setDraft((prev) => ({
+                                ...prev,
+                                identificationMode: opt.mode,
+                              }))
+                            }
+                            className="mt-0.5"
+                          />
+                          <span>
+                            <strong className="block">
+                              {DOCUMENT_IDENTIFICATION_MODE_LABELS[opt.mode]}
+                            </strong>
+                            <span className="font-normal text-ink-muted block mt-0.5">
+                              {opt.desc}
+                            </span>
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
                 </div>
-                <p className="text-xs text-ink-muted mt-0.5">
-                  Tokens soportados:{' '}
-                  <code className="font-mono">{'{PREFIX}'}</code>,{' '}
-                  <code className="font-mono">{'{YYYY}'}</code>,{' '}
-                  <code className="font-mono">{'{YY}'}</code>,{' '}
-                  <code className="font-mono">{'{SEQ}'}</code>.
-                </p>
-              </div>
-              <div className="bg-surface border border-hairline px-3 py-1.5 rounded-sm text-xs">
-                <span className="text-ink-muted">Siguiente folio previsto: </span>
-                <span className="font-mono font-semibold text-sovereign-blue">
-                  {formatFolioFromConfig(draft.folioConfig)}
-                </span>
-              </div>
-            </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs">
-              <label className="space-y-1">
-                <span className="font-semibold text-navy-deep block">Prefijo</span>
-                <input
-                  type="text"
-                  value={draft.folioConfig?.prefix || ''}
-                  onChange={(e) =>
-                    updateFolioConfig({ prefix: e.target.value.toUpperCase() })
-                  }
-                  placeholder="UNX-DOC"
-                  className="w-full min-h-[38px] px-2.5 py-1.5 border border-hairline rounded-sm bg-surface font-mono"
-                />
-              </label>
-              <label className="space-y-1 sm:col-span-2">
-                <span className="font-semibold text-navy-deep block">Patrón de folio</span>
-                <input
-                  type="text"
-                  value={draft.folioConfig?.pattern || '{PREFIX}-{YYYY}-{SEQ}'}
-                  onChange={(e) => updateFolioConfig({ pattern: e.target.value })}
-                  placeholder="{PREFIX}-{YYYY}-{SEQ}"
-                  className="w-full min-h-[38px] px-2.5 py-1.5 border border-hairline rounded-sm bg-surface font-mono"
-                />
-              </label>
-              <div className="grid grid-cols-2 gap-2">
-                <label className="space-y-1">
-                  <span className="font-semibold text-navy-deep block">Consecutivo</span>
-                  <input
-                    type="number"
-                    min={1}
-                    value={draft.folioConfig?.nextConsecutive ?? 1}
-                    onChange={(e) =>
-                      updateFolioConfig({
-                        nextConsecutive: Math.max(1, Number(e.target.value) || 1),
-                      })
-                    }
-                    className="w-full min-h-[38px] px-2 py-1.5 border border-hairline rounded-sm bg-surface font-mono"
-                  />
-                </label>
-                <label className="space-y-1">
-                  <span className="font-semibold text-navy-deep block">Dígitos</span>
-                  <input
-                    type="number"
-                    min={2}
-                    max={8}
-                    value={draft.folioConfig?.padding ?? 4}
-                    onChange={(e) =>
-                      updateFolioConfig({
-                        padding: Math.min(8, Math.max(2, Number(e.target.value) || 4)),
-                      })
-                    }
-                    className="w-full min-h-[38px] px-2 py-1.5 border border-hairline rounded-sm bg-surface font-mono"
-                  />
-                </label>
-              </div>
-            </div>
+                {/* 4A. Configuración de Folio (condicional) */}
+                {usesFolio && (
+                  <div className="border border-hairline bg-canvas p-4 rounded-sm space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-2">
+                      <div>
+                        <div className="text-xs font-bold uppercase tracking-[0.08em] text-navy-deep">
+                          4A. Configuración de folio oficial automático (servidor)
+                        </div>
+                        <p className="text-xs text-ink-muted mt-0.5">
+                          Tokens soportados:{' '}
+                          <code className="font-mono">{'{PREFIX}'}</code>,{' '}
+                          <code className="font-mono">{'{TEXT}'}</code>,{' '}
+                          <code className="font-mono">{'{YYYY}'}</code>,{' '}
+                          <code className="font-mono">{'{YY}'}</code>,{' '}
+                          <code className="font-mono">{'{SEQ}'}</code>.
+                        </p>
+                      </div>
+                      <div className="bg-surface border border-hairline px-3 py-1.5 rounded-sm text-xs">
+                        <span className="text-ink-muted">Siguiente folio previsto: </span>
+                        <span className="font-mono font-semibold text-sovereign-blue">
+                          {formatFolioFromConfig(draft.folioConfig)}
+                        </span>
+                      </div>
+                    </div>
 
-            <div className="flex flex-wrap gap-4 text-xs pt-1">
-              <label className="inline-flex items-center gap-2 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={draft.folioConfig?.annualReset ?? true}
-                  onChange={(e) =>
-                    updateFolioConfig({ annualReset: e.target.checked })
-                  }
-                />
-                <span>Reiniciar consecutivo anualmente al cambiar de año</span>
-              </label>
-              <label className="inline-flex items-center gap-2 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={draft.folioConfig?.allowManualOverride ?? false}
-                  onChange={(e) =>
-                    updateFolioConfig({ allowManualOverride: e.target.checked })
-                  }
-                />
-                <span>
-                  Permitir sobrescritura manual de folio/fecha en casos excepcionales (con
-                  justificación obligatoria)
-                </span>
-              </label>
-            </div>
-          </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
+                      <label className="space-y-1">
+                        <span className="font-semibold text-navy-deep block">
+                          Prefijo institucional
+                        </span>
+                        <input
+                          type="text"
+                          value={draft.folioConfig?.prefix || ''}
+                          onChange={(e) =>
+                            updateFolioConfig({ prefix: e.target.value.toUpperCase() })
+                          }
+                          placeholder="UNIFEXIA"
+                          className="w-full min-h-[38px] px-2.5 py-1.5 border border-hairline rounded-sm bg-surface font-mono"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="font-semibold text-navy-deep block">
+                          Texto adicional (opcional)
+                        </span>
+                        <input
+                          type="text"
+                          value={draft.folioConfig?.additionalText || ''}
+                          onChange={(e) =>
+                            updateFolioConfig(
+                              { additionalText: e.target.value.toUpperCase() },
+                              true,
+                            )
+                          }
+                          placeholder="Ej. REG, CERT"
+                          className="w-full min-h-[38px] px-2.5 py-1.5 border border-hairline rounded-sm bg-surface font-mono"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="font-semibold text-navy-deep block">Separador</span>
+                        <select
+                          value={draft.folioConfig?.separator ?? '-'}
+                          onChange={(e) =>
+                            updateFolioConfig({ separator: e.target.value }, true)
+                          }
+                          className="w-full min-h-[38px] px-2.5 py-1.5 border border-hairline rounded-sm bg-surface font-mono"
+                        >
+                          <option value="-">Guion (-)</option>
+                          <option value="_">Guion bajo (_)</option>
+                          <option value="">Sin separador</option>
+                        </select>
+                      </label>
+                      <label className="space-y-1">
+                        <span className="font-semibold text-navy-deep block">Consecutivo</span>
+                        <input
+                          type="number"
+                          min={1}
+                          value={draft.folioConfig?.nextConsecutive ?? 1}
+                          onChange={(e) =>
+                            updateFolioConfig({
+                              nextConsecutive: Math.max(1, Number(e.target.value) || 1),
+                            })
+                          }
+                          className="w-full min-h-[38px] px-2 py-1.5 border border-hairline rounded-sm bg-surface font-mono"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="font-semibold text-navy-deep block">Dígitos</span>
+                        <input
+                          type="number"
+                          min={2}
+                          max={10}
+                          value={draft.folioConfig?.padding ?? 4}
+                          onChange={(e) =>
+                            updateFolioConfig({
+                              padding: Math.min(10, Math.max(2, Number(e.target.value) || 4)),
+                            })
+                          }
+                          className="w-full min-h-[38px] px-2 py-1.5 border border-hairline rounded-sm bg-surface font-mono"
+                        />
+                      </label>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs items-end">
+                      <label className="space-y-1 sm:col-span-2">
+                        <span className="font-semibold text-navy-deep block">
+                          Formato general del folio
+                        </span>
+                        <input
+                          type="text"
+                          value={draft.folioConfig?.pattern || '{PREFIX}-{YYYY}-{SEQ}'}
+                          onChange={(e) => updateFolioConfig({ pattern: e.target.value })}
+                          placeholder="{PREFIX}-{YYYY}-{SEQ}"
+                          className="w-full min-h-[38px] px-2.5 py-1.5 border border-hairline rounded-sm bg-surface font-mono"
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => updateFolioConfig({}, true)}
+                        className="min-h-[38px] px-3 py-1.5 border border-hairline rounded-sm bg-surface text-xs font-semibold text-navy-deep hover:bg-white cursor-pointer"
+                      >
+                        Aplicar campos al patrón
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap gap-4 text-xs pt-1">
+                      <label className="inline-flex items-center gap-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={draft.folioConfig?.includeYear ?? true}
+                          onChange={(e) =>
+                            updateFolioConfig({ includeYear: e.target.checked }, true)
+                          }
+                        />
+                        <span>Incluir año en el folio</span>
+                      </label>
+                      <label className="inline-flex items-center gap-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={draft.folioConfig?.annualReset ?? true}
+                          onChange={(e) =>
+                            updateFolioConfig({ annualReset: e.target.checked })
+                          }
+                        />
+                        <span>Reiniciar consecutivo anualmente al cambiar de año</span>
+                      </label>
+                      <label className="inline-flex items-center gap-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={draft.folioConfig?.allowManualOverride ?? false}
+                          onChange={(e) =>
+                            updateFolioConfig({ allowManualOverride: e.target.checked })
+                          }
+                        />
+                        <span>
+                          Permitir sobrescritura manual de folio/fecha en casos excepcionales (con justificación obligatoria)
+                        </span>
+                      </label>
+                    </div>
+                  </div>
+                )}
+
+                {/* 4B. Configuración de Número de Documento Alfanumérico (condicional) */}
+                {usesDocNum && (
+                  <div className="border border-hairline bg-canvas p-4 rounded-sm space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-2">
+                      <div>
+                        <div className="text-xs font-bold uppercase tracking-[0.08em] text-navy-deep">
+                          4B. Configuración de número de documento alfanumérico (servidor)
+                        </div>
+                        <p className="text-xs text-ink-muted mt-0.5">
+                          Tokens:{' '}
+                          <code className="font-mono">{'{PREFIX}'}</code>,{' '}
+                          <code className="font-mono">{'{TEXT}'}</code>,{' '}
+                          <code className="font-mono">{'{SEP}'}</code>,{' '}
+                          <code className="font-mono">{'{YYYY}'}</code>,{' '}
+                          <code className="font-mono">{'{MM}'}</code>,{' '}
+                          <code className="font-mono">{'{SEQ}'}</code>. Ejemplos: <code className="font-mono">U 3344478</code>, <code className="font-mono">DUC 62937393</code>.
+                        </p>
+                      </div>
+                      <div className="bg-surface border border-hairline px-3 py-1.5 rounded-sm text-xs">
+                        <span className="text-ink-muted">Siguiente número previsto: </span>
+                        <span className="font-mono font-semibold text-sovereign-blue">
+                          {formatDocumentNumberFromConfig(docNumCfg)}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
+                      <label className="space-y-1">
+                        <span className="font-semibold text-navy-deep block">
+                          Prefijo literal / alfanumérico *
+                        </span>
+                        <input
+                          type="text"
+                          value={docNumCfg.prefix}
+                          onChange={(e) =>
+                            updateDocNumberConfig({ prefix: e.target.value.toUpperCase() })
+                          }
+                          placeholder="Ej. U, DUC"
+                          className="w-full min-h-[38px] px-2.5 py-1.5 border border-hairline rounded-sm bg-surface font-mono"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="font-semibold text-navy-deep block">
+                          Texto adicional (opcional)
+                        </span>
+                        <input
+                          type="text"
+                          value={docNumCfg.additionalText || ''}
+                          onChange={(e) =>
+                            updateDocNumberConfig(
+                              { additionalText: e.target.value.toUpperCase() },
+                              true,
+                            )
+                          }
+                          placeholder="Ej. CIV"
+                          className="w-full min-h-[38px] px-2.5 py-1.5 border border-hairline rounded-sm bg-surface font-mono"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="font-semibold text-navy-deep block">Separador</span>
+                        <select
+                          value={docNumCfg.separator}
+                          onChange={(e) =>
+                            updateDocNumberConfig({ separator: e.target.value })
+                          }
+                          className="w-full min-h-[38px] px-2.5 py-1.5 border border-hairline rounded-sm bg-surface font-mono"
+                        >
+                          <option value=" ">Espacio (U 0000001)</option>
+                          <option value="-">Guion (DUC-0000001)</option>
+                          <option value="/">Diagonal (DUC/0000001)</option>
+                          <option value="">Sin separador (U0000001)</option>
+                        </select>
+                      </label>
+                      <label className="space-y-1">
+                        <span className="font-semibold text-navy-deep block">
+                          Dígitos numéricos
+                        </span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={12}
+                          value={docNumCfg.digitLength}
+                          onChange={(e) =>
+                            updateDocNumberConfig({
+                              digitLength: Math.min(12, Math.max(1, Number(e.target.value) || 7)),
+                            })
+                          }
+                          className="w-full min-h-[38px] px-2 py-1.5 border border-hairline rounded-sm bg-surface font-mono"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="font-semibold text-navy-deep block">
+                          Consecutivo inicial
+                        </span>
+                        <input
+                          type="number"
+                          min={1}
+                          value={docNumCfg.nextConsecutive}
+                          onChange={(e) =>
+                            updateDocNumberConfig({
+                              nextConsecutive: Math.max(1, Number(e.target.value) || 1),
+                            })
+                          }
+                          className="w-full min-h-[38px] px-2 py-1.5 border border-hairline rounded-sm bg-surface font-mono"
+                        />
+                      </label>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                      <label className="space-y-1">
+                        <span className="font-semibold text-navy-deep block">
+                          Política de reinicio
+                        </span>
+                        <select
+                          value={docNumCfg.resetPolicy}
+                          onChange={(e) =>
+                            updateDocNumberConfig({
+                              resetPolicy: e.target.value as DocumentNumberResetPolicy,
+                            })
+                          }
+                          className="w-full min-h-[38px] px-2.5 py-1.5 border border-hairline rounded-sm bg-surface"
+                        >
+                          {(
+                            Object.keys(
+                              DOCUMENT_NUMBER_RESET_LABELS,
+                            ) as DocumentNumberResetPolicy[]
+                          ).map((pol) => (
+                            <option key={pol} value={pol}>
+                              {DOCUMENT_NUMBER_RESET_LABELS[pol]}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="space-y-1 sm:col-span-2">
+                        <span className="font-semibold text-navy-deep block">
+                          Formato general del número de documento
+                        </span>
+                        <input
+                          type="text"
+                          value={docNumCfg.pattern}
+                          onChange={(e) =>
+                            updateDocNumberConfig({ pattern: e.target.value })
+                          }
+                          placeholder="{PREFIX}{SEP}{SEQ}"
+                          className="w-full min-h-[38px] px-2.5 py-1.5 border border-hairline rounded-sm bg-surface font-mono"
+                        />
+                      </label>
+                    </div>
+
+                    <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={docNumCfg.allowManualOverride}
+                        onChange={(e) =>
+                          updateDocNumberConfig({ allowManualOverride: e.target.checked })
+                        }
+                      />
+                      <span>
+                        Permitir captura o modificación manual del número de documento (sujeta a validación estricta de unicidad en servidor)
+                      </span>
+                    </label>
+                  </div>
+                )}
+
+                {/* 4C. Formato de Presentación de Fechas */}
+                <div className="border border-hairline bg-canvas p-4 rounded-sm space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-2">
+                    <div>
+                      <div className="text-xs font-bold uppercase tracking-[0.08em] text-navy-deep">
+                        4C. Presentación estética de fechas
+                      </div>
+                      <p className="text-xs text-ink-muted mt-0.5">
+                        Las fechas se almacenan internamente en estándar ISO (YYYY-MM-DD) y se renderizan con este formato en <code>{'{{fecha_emision}}'}</code>, <code>{'{{fecha_vencimiento}}'}</code> y campos de fecha de formularios.
+                      </p>
+                    </div>
+                    <div className="bg-surface border border-hairline px-3 py-1.5 rounded-sm text-xs">
+                      <span className="text-ink-muted">Fecha de hoy vista final: </span>
+                      <span className="font-semibold text-sovereign-blue">
+                        {formatIsoDateWithConfig(previewStartDate, dateCfg)}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                    <label className="space-y-1">
+                      <span className="font-semibold text-navy-deep block">
+                        Formato de fecha del servicio
+                      </span>
+                      <select
+                        value={dateCfg.preset}
+                        onChange={(e) =>
+                          updateDateConfig({
+                            preset: e.target.value as DocumentDateFormatPreset,
+                          })
+                        }
+                        className="w-full min-h-[38px] px-2.5 py-1.5 border border-hairline rounded-sm bg-surface"
+                      >
+                        {DOCUMENT_DATE_PRESETS.map((opt) => (
+                          <option key={opt.preset} value={opt.preset}>
+                            {opt.label} ({opt.example})
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <label className="space-y-1">
+                      <span className="font-semibold text-navy-deep block">
+                        Patrón {dateCfg.preset === 'custom' ? 'personalizado *' : '(activo)'}
+                      </span>
+                      <input
+                        type="text"
+                        readOnly={dateCfg.preset !== 'custom'}
+                        value={activeDatePattern}
+                        onChange={(e) =>
+                          updateDateConfig({
+                            preset: 'custom',
+                            customPattern: e.target.value,
+                          })
+                        }
+                        placeholder="D [de] MMMM [de] YYYY"
+                        className={`w-full min-h-[38px] px-2.5 py-1.5 border rounded-sm font-mono ${
+                          dateCfg.preset === 'custom'
+                            ? dateSyntaxEval.valid
+                              ? 'border-hairline bg-surface'
+                              : 'border-red-400 bg-red-50 text-red-900'
+                            : 'border-hairline bg-surface/70 text-ink-muted'
+                        }`}
+                      />
+                    </label>
+                  </div>
+
+                  {dateCfg.preset === 'custom' && (
+                    <div className="space-y-1.5 text-[11px]">
+                      <p className="text-ink-muted">
+                        Tokens disponibles: <code className="font-mono">D</code>,{' '}
+                        <code className="font-mono">DD</code>, <code className="font-mono">M</code>,{' '}
+                        <code className="font-mono">MM</code>, <code className="font-mono">MMM</code>,{' '}
+                        <code className="font-mono">MMMM</code>, <code className="font-mono">YY</code>,{' '}
+                        <code className="font-mono">YYYY</code>. Encierre texto literal entre corchetes:{' '}
+                        <code className="font-mono">D [de] MMMM [del año] YYYY</code>.
+                      </p>
+                      {!dateSyntaxEval.valid && (
+                        <div className="bg-red-50 border border-red-300 text-red-900 px-3 py-2 rounded-sm">
+                          {dateSyntaxEval.reason}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* 4D. Vigencia del documento */}
+                <div className="border border-hairline bg-canvas p-4 rounded-sm space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-2">
+                    <div>
+                      <div className="text-xs font-bold uppercase tracking-[0.08em] text-navy-deep">
+                        4D. Vigencia y expiración documental (independiente de firmas/sellos)
+                      </div>
+                      <p className="text-xs text-ink-muted mt-0.5">
+                        Determina automáticamente el vencimiento al emitir y alimenta las variables <code>{'{{vigencia}}'}</code> y <code>{'{{fecha_vencimiento}}'}</code>.
+                      </p>
+                    </div>
+                    <div className="bg-surface border border-hairline px-3 py-1.5 rounded-sm text-xs">
+                      <span className="text-ink-muted">Vista previa: </span>
+                      <span className="font-semibold text-navy-deep">
+                        {previewValiditySummary}
+                      </span>
+                      {previewExpirationDisplay && (
+                        <span className="text-ink-muted">
+                          {' '}
+                          · Vence: <strong className="text-sovereign-blue">{previewExpirationDisplay}</strong>
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                    <label className="space-y-1">
+                      <span className="font-semibold text-navy-deep block">
+                        Modalidad de vigencia
+                      </span>
+                      <select
+                        value={validityCfg.mode}
+                        onChange={(e) =>
+                          updateValidityConfig({
+                            mode: e.target.value as DocumentValidityMode,
+                          })
+                        }
+                        className="w-full min-h-[38px] px-2.5 py-1.5 border border-hairline rounded-sm bg-surface"
+                      >
+                        {(
+                          Object.keys(
+                            DOCUMENT_VALIDITY_MODE_LABELS,
+                          ) as DocumentValidityMode[]
+                        ).map((m) => (
+                          <option key={m} value={m}>
+                            {DOCUMENT_VALIDITY_MODE_LABELS[m]}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    {(validityCfg.mode === 'days' ||
+                      validityCfg.mode === 'months' ||
+                      validityCfg.mode === 'years') && (
+                      <label className="space-y-1">
+                        <span className="font-semibold text-navy-deep block">
+                          Cantidad ({DOCUMENT_VALIDITY_MODE_LABELS[validityCfg.mode].replace('Plazo por ', '')})
+                        </span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={36500}
+                          value={validityCfg.amount ?? 1}
+                          onChange={(e) =>
+                            updateValidityConfig({
+                              amount: Math.max(1, Number(e.target.value) || 1),
+                            })
+                          }
+                          className="w-full min-h-[38px] px-2.5 py-1.5 border border-hairline rounded-sm bg-surface font-mono"
+                        />
+                      </label>
+                    )}
+
+                    <label className="space-y-1">
+                      <span className="font-semibold text-navy-deep block">
+                        Zona horaria institucional del servicio
+                      </span>
+                      <select
+                        value={validityCfg.timezone || 'America/Mexico_City'}
+                        onChange={(e) =>
+                          updateValidityConfig({ timezone: e.target.value })
+                        }
+                        className="w-full min-h-[38px] px-2.5 py-1.5 border border-hairline rounded-sm bg-surface"
+                      >
+                        {INSTITUTIONAL_TIMEZONE_OPTIONS.map((tz) => (
+                          <option key={tz.value} value={tz.value}>
+                            {tz.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+
+                  {validityCfg.mode === 'indefinite' && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs pt-1">
+                      <label className="space-y-1">
+                        <span className="font-semibold text-navy-deep block">
+                          Comportamiento de {'{{fecha_vencimiento}}'} en documentos sin vencimiento
+                        </span>
+                        <select
+                          value={validityCfg.indefiniteDisplayMode || 'indefinite_label'}
+                          onChange={(e) =>
+                            updateValidityConfig({
+                              indefiniteDisplayMode: e.target
+                                .value as IndefiniteExpirationDisplayMode,
+                            })
+                          }
+                          className="w-full min-h-[38px] px-2.5 py-1.5 border border-hairline rounded-sm bg-surface"
+                        >
+                          <option value="indefinite_label">
+                            Mostrar «Vigencia indefinida»
+                          </option>
+                          <option value="empty">Dejar vacío (sin texto)</option>
+                          <option value="custom_text">Texto institucional personalizado</option>
+                        </select>
+                      </label>
+                      {validityCfg.indefiniteDisplayMode === 'custom_text' && (
+                        <label className="space-y-1">
+                          <span className="font-semibold text-navy-deep block">
+                            Texto personalizado para {'{{fecha_vencimiento}}'}
+                          </span>
+                          <input
+                            type="text"
+                            maxLength={120}
+                            value={validityCfg.indefiniteCustomText || ''}
+                            onChange={(e) =>
+                              updateValidityConfig({
+                                indefiniteCustomText: e.target.value,
+                              })
+                            }
+                            placeholder="Ej. Sin fecha de vencimiento"
+                            className="w-full min-h-[38px] px-2.5 py-1.5 border border-hairline rounded-sm bg-surface"
+                          />
+                        </label>
+                      )}
+                    </div>
+                  )}
+
+                  {validityCfg.mode === 'specific_date' && (
+                    <p className="text-[11px] text-ink-muted">
+                      Al emitir un documento o aprobar una solicitud de este servicio, el operador deberá capturar obligatoriamente la fecha determinada de vencimiento.
+                    </p>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
 
           {/* 5. Ubicación de destino */}
           <div className="border border-hairline bg-canvas p-4 rounded-sm space-y-3">
@@ -727,7 +1423,19 @@ export function DocServiceConfigPanel({
             setDraft((prev) => ({ ...prev, templateConfig: nextTemplate }))
           }
           documentTitle={draft.name}
-          folioPreview={formatFolioFromConfig(draft.folioConfig)}
+          identificationMode={normalizeIdentificationMode(draft.identificationMode)}
+          folioPreview={
+            serviceUsesFolio(draft.identificationMode)
+              ? formatFolioFromConfig(draft.folioConfig)
+              : ''
+          }
+          documentNumberPreview={
+            serviceUsesDocumentNumber(draft.identificationMode)
+              ? formatDocumentNumberFromConfig(draft.documentNumberConfig)
+              : ''
+          }
+          dateConfig={draft.dateConfig}
+          validityConfig={draft.validityConfig}
           verificationCodePreview="UNX-MUESTRA-0000"
           issuerEntityName={draft.issuerEntityName}
           issuerAuthorityName={draft.issuerAuthorityName}
@@ -1007,11 +1715,20 @@ export function DocServiceConfigPanel({
                 </select>
               </label>
 
-              <div className="text-xs bg-surface border border-hairline p-3 rounded-sm flex flex-col justify-center">
-                <span className="text-ink-muted">Folio activo configurado en General:</span>
-                <span className="font-mono font-semibold text-navy-deep mt-0.5">
-                  {formatFolioFromConfig(draft.folioConfig)}
+              <div className="text-xs bg-surface border border-hairline p-3 rounded-sm flex flex-col justify-center space-y-1">
+                <span className="text-ink-muted">
+                  Identificación activa ({DOCUMENT_IDENTIFICATION_MODE_LABELS[normalizeIdentificationMode(draft.identificationMode)]}):
                 </span>
+                {serviceUsesFolio(draft.identificationMode) && (
+                  <span className="font-mono font-semibold text-navy-deep">
+                    Folio: {formatFolioFromConfig(draft.folioConfig)}
+                  </span>
+                )}
+                {serviceUsesDocumentNumber(draft.identificationMode) && (
+                  <span className="font-mono font-semibold text-sovereign-blue">
+                    N° documento: {formatDocumentNumberFromConfig(draft.documentNumberConfig)}
+                  </span>
+                )}
               </div>
             </div>
           </div>
@@ -1107,6 +1824,312 @@ export function DocServiceConfigPanel({
               </label>
             </div>
           </div>
+
+          {(() => {
+            const effects = normalizeServiceInstitutionalEffects(draft.institutionalEffects);
+            const updateEffects = (
+              patch: Partial<typeof effects>,
+            ) => {
+              setDraft((prev) => ({
+                ...prev,
+                institutionalEffects: normalizeServiceInstitutionalEffects({
+                  ...(prev.institutionalEffects || effects),
+                  ...patch,
+                }),
+              }));
+            };
+
+            return (
+              <div className="border border-hairline bg-canvas p-4 rounded-sm space-y-4 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-2">
+                  <div className="text-xs font-bold uppercase tracking-[0.08em] text-navy-deep">
+                    4. Efectos institucionales de la aprobación
+                  </div>
+                  <span className="font-mono text-[11px] text-ink-muted">
+                    {effects.mode === 'grant_statuses'
+                      ? `${effects.grantStatusIds.length} condición(es) vinculada(s)`
+                      : 'Documento ordinario sin efectos'}
+                  </span>
+                </div>
+
+                <p className="text-ink-muted leading-relaxed">
+                  Defina si la aprobación o emisión de este servicio es puramente documental o si concede una o más condiciones existentes en <strong>Estados Institucionales</strong>. Este apartado nunca otorga ciudadanía automática, adscripción institucional ni cargos administrativos.
+                </p>
+
+                {!canConfigureInstitutionalEffects && (
+                  <div className="border border-amber-300 bg-amber-50 text-amber-950 p-3 rounded-sm">
+                    Solo un <strong>Administrador Maestro</strong> o un operador con acceso al módulo <strong>Estados Institucionales</strong> puede modificar los efectos institucionales de este servicio. Los demás ajustes documentales pueden guardarse normalmente.
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label
+                    className={`flex items-start gap-2 border p-3 rounded-sm ${
+                      effects.mode === 'none'
+                        ? 'border-sovereign-blue bg-surface font-semibold text-navy-deep'
+                        : 'border-hairline bg-surface text-ink'
+                    } ${canConfigureInstitutionalEffects ? 'cursor-pointer' : 'opacity-70'}`}
+                  >
+                    <input
+                      type="radio"
+                      name="institutional-effects-mode"
+                      checked={effects.mode === 'none'}
+                      disabled={!canConfigureInstitutionalEffects}
+                      onChange={() =>
+                        updateEffects({
+                          mode: 'none',
+                          grantStatusIds: [],
+                        })
+                      }
+                      className="mt-0.5"
+                    />
+                    <span>
+                      <strong className="block">Sin efecto institucional (documento ordinario)</strong>
+                      <span className="block font-normal text-ink-muted mt-0.5">
+                        El documento emitido acredita hechos o trámites, sin alterar condiciones ni habilitar secciones en Mi Espacio.
+                      </span>
+                    </span>
+                  </label>
+
+                  <label
+                    className={`flex items-start gap-2 border p-3 rounded-sm ${
+                      effects.mode === 'grant_statuses'
+                        ? 'border-sovereign-blue bg-surface font-semibold text-navy-deep'
+                        : 'border-hairline bg-surface text-ink'
+                    } ${canConfigureInstitutionalEffects ? 'cursor-pointer' : 'opacity-70'}`}
+                  >
+                    <input
+                      type="radio"
+                      name="institutional-effects-mode"
+                      checked={effects.mode === 'grant_statuses'}
+                      disabled={!canConfigureInstitutionalEffects}
+                      onChange={() =>
+                        updateEffects({
+                          mode: 'grant_statuses',
+                        })
+                      }
+                      className="mt-0.5"
+                    />
+                    <span>
+                      <strong className="block">Conceder condiciones de Estados Institucionales</strong>
+                      <span className="block font-normal text-ink-muted mt-0.5">
+                        Al cumplirse el evento autorizado, registra asignaciones trazables en el expediente del titular con respaldo documental.
+                      </span>
+                    </span>
+                  </label>
+                </div>
+
+                {effects.mode === 'grant_statuses' && (
+                  <div className="space-y-4 border-t border-hairline pt-4">
+                    <div className="space-y-2">
+                      <div className="font-semibold text-navy-deep">
+                        Condiciones del catálogo a conceder (seleccione al menos una)
+                      </div>
+                      {catalogStatuses.length === 0 ? (
+                        <p className="text-ink-muted italic">
+                          No hay condiciones activas en Estados Institucionales. Cree primero la condición en dicho módulo.
+                        </p>
+                      ) : (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {catalogStatuses.map((st) => {
+                            const selectedGrant = effects.grantStatusIds.includes(
+                              st.statusId,
+                            );
+                            return (
+                              <label
+                                key={st.statusId}
+                                className={`flex items-start gap-2 p-2.5 border rounded-sm ${
+                                  selectedGrant
+                                    ? 'bg-surface border-sovereign-blue font-semibold text-navy-deep'
+                                    : 'bg-surface border-hairline text-ink'
+                                } ${canConfigureInstitutionalEffects ? 'cursor-pointer' : 'opacity-70'}`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  disabled={!canConfigureInstitutionalEffects}
+                                  checked={selectedGrant}
+                                  onChange={() => {
+                                    const nextIds = selectedGrant
+                                      ? effects.grantStatusIds.filter(
+                                          (id) => id !== st.statusId,
+                                        )
+                                      : [...effects.grantStatusIds, st.statusId];
+                                    updateEffects({ grantStatusIds: nextIds });
+                                  }}
+                                  className="mt-0.5"
+                                />
+                                <span className="min-w-0">
+                                  <span className="block">{st.name}</span>
+                                  <span className="font-mono text-[11px] font-normal text-ink-muted block">
+                                    {st.code}
+                                    {st.grantsInstitutionalSections?.length
+                                      ? ` · ${st.grantsInstitutionalSections.length} espacio(s)`
+                                      : ''}
+                                  </span>
+                                </span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      <label className="space-y-1 block">
+                        <span className="font-semibold text-navy-deep block">
+                          Momento del otorgamiento
+                        </span>
+                        <select
+                          disabled={!canConfigureInstitutionalEffects}
+                          value={effects.triggerEvent}
+                          onChange={(e) =>
+                            updateEffects({
+                              triggerEvent: e.target
+                                .value as DocumentServiceInstitutionalTriggerEvent,
+                            })
+                          }
+                          className="w-full min-h-[38px] px-2.5 py-1.5 border border-hairline rounded-sm bg-surface text-xs"
+                        >
+                          <option value="document_issued">
+                            Al emitir el documento oficial vigente
+                          </option>
+                          <option value="application_approved">
+                            Al aprobar la solicitud vinculada al servicio
+                          </option>
+                          <option value="either">
+                            Al primero que ocurra (aprobación o emisión, sin duplicar)
+                          </option>
+                        </select>
+                      </label>
+
+                      <label className="space-y-1 block">
+                        <span className="font-semibold text-navy-deep block">
+                          Política si el documento origen se anula o revoca
+                        </span>
+                        <select
+                          disabled={!canConfigureInstitutionalEffects}
+                          value={effects.reversalPolicy}
+                          onChange={(e) =>
+                            updateEffects({
+                              reversalPolicy: e.target
+                                .value as DocumentServiceReversalPolicy,
+                            })
+                          }
+                          className="w-full min-h-[38px] px-2.5 py-1.5 border border-hairline rounded-sm bg-surface text-xs"
+                        >
+                          <option value="status_default">
+                            Seguir regla propia de cada condición en Estados Institucionales
+                          </option>
+                          <option value="keep_history_and_revoke">
+                            Retirar condición automáticamente y conservar historial
+                          </option>
+                          <option value="flag_review">
+                            Marcar asignación para revisión administrativa sin retirar
+                          </option>
+                          <option value="keep_active">
+                            Conservar la condición activa aunque se anule el documento
+                          </option>
+                        </select>
+                      </label>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <label className="flex items-start gap-2 border border-hairline bg-surface p-3 rounded-sm cursor-pointer">
+                        <input
+                          type="checkbox"
+                          disabled={!canConfigureInstitutionalEffects}
+                          checked={effects.requiresPriorApproval}
+                          onChange={(e) =>
+                            updateEffects({
+                              requiresPriorApproval: e.target.checked,
+                            })
+                          }
+                          className="mt-0.5"
+                        />
+                        <span>
+                          <strong className="block">Exigir solicitud previa aprobada</strong>
+                          <span className="text-ink-muted font-normal block mt-0.5">
+                            Impide que una emisión manual directa sin solicitud aprobada conceda las condiciones.
+                          </span>
+                        </span>
+                      </label>
+
+                      <label className="flex items-start gap-2 border border-hairline bg-surface p-3 rounded-sm cursor-pointer">
+                        <input
+                          type="checkbox"
+                          disabled={!canConfigureInstitutionalEffects}
+                          checked={effects.allowOnReissue}
+                          onChange={(e) =>
+                            updateEffects({
+                              allowOnReissue: e.target.checked,
+                            })
+                          }
+                          className="mt-0.5"
+                        />
+                        <span>
+                          <strong className="block">Evaluar también en reexpediciones</strong>
+                          <span className="text-ink-muted font-normal block mt-0.5">
+                            Si se desmarca, reexpedir el documento no reevalúa ni vuelve a otorgar la condición.
+                          </span>
+                        </span>
+                      </label>
+                    </div>
+
+                    <div className="space-y-2 border border-hairline bg-surface p-3 rounded-sm">
+                      <div className="font-semibold text-navy-deep">
+                        Categorías administrativas autorizadas para aprobar la concesión (vacío = rigen las autoridades del servicio)
+                      </div>
+                      <div className="flex flex-wrap gap-4">
+                        {ADMIN_CATEGORIES.map((cat) => {
+                          const checked = effects.allowedGrantApproverCategories.includes(
+                            cat.value,
+                          );
+                          return (
+                            <label key={cat.value} className="inline-flex items-center gap-2">
+                              <input
+                                type="checkbox"
+                                disabled={!canConfigureInstitutionalEffects}
+                                checked={checked}
+                                onChange={() => {
+                                  const nextCats = checked
+                                    ? effects.allowedGrantApproverCategories.filter(
+                                        (c) => c !== cat.value,
+                                      )
+                                    : [
+                                        ...effects.allowedGrantApproverCategories,
+                                        cat.value,
+                                      ];
+                                  updateEffects({
+                                    allowedGrantApproverCategories: nextCats,
+                                  });
+                                }}
+                              />
+                              <span>{cat.label}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <label className="block space-y-1">
+                      <span className="font-semibold text-navy-deep block">
+                        Fundamento o notas de efecto institucional (opcional)
+                      </span>
+                      <input
+                        type="text"
+                        disabled={!canConfigureInstitutionalEffects}
+                        maxLength={400}
+                        value={effects.notes || ''}
+                        onChange={(e) => updateEffects({ notes: e.target.value })}
+                        placeholder="Ej. Acreditación diplomática vinculada a decreto oficial."
+                        className="w-full min-h-[38px] px-3 py-1.5 border border-hairline rounded-sm bg-surface text-xs"
+                      />
+                    </label>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
         </div>
       )}
     </div>

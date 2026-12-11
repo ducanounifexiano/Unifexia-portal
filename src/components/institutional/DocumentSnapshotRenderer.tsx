@@ -17,9 +17,13 @@ import type {
 
 interface DocumentSnapshotRendererProps {
   snapshot: RenderedDocumentSnapshot;
-  folio: string;
+  folio?: string;
+  documentNumber?: string;
   verificationCode: string;
   title: string;
+  expiresAtISO?: string;
+  validitySummary?: string;
+  formattedExpirationDate?: string;
   isSampleWatermark?: boolean;
   interactive?: boolean;
   activePageId?: string;
@@ -35,9 +39,13 @@ interface DocumentSnapshotRendererProps {
 
 export function DocumentSnapshotRenderer({
   snapshot,
-  folio,
+  folio = '',
+  documentNumber = '',
   verificationCode,
   title,
+  expiresAtISO,
+  validitySummary,
+  formattedExpirationDate,
   isSampleWatermark = false,
   interactive = false,
   activePageId,
@@ -72,7 +80,7 @@ export function DocumentSnapshotRenderer({
 
   useEffect(() => {
     let active = true;
-    generateQrDataUrlForDocument(folio, verificationCode)
+    generateQrDataUrlForDocument(folio, verificationCode, documentNumber)
       .then((url) => {
         if (active) setQrDataUrl(url);
       })
@@ -82,7 +90,7 @@ export function DocumentSnapshotRenderer({
     return () => {
       active = false;
     };
-  }, [folio, verificationCode]);
+  }, [folio, documentNumber, verificationCode]);
 
   const { templateConfig, resolvedVariables, assets } = snapshot;
   const pages = normalizeTemplatePages(templateConfig);
@@ -99,9 +107,18 @@ export function DocumentSnapshotRenderer({
     onChangeActivePage?.(pageId);
   };
 
-  const safeFileSlug = (folio || title || 'documento')
+  const safeFileSlug = (
+    [folio, documentNumber, title].find((v) => Boolean(v && v.trim())) || 'documento'
+  )
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, '-');
+
+  const identifierSummary = [
+    folio?.trim() ? `Folio ${folio.trim()}` : '',
+    documentNumber?.trim() ? `N° ${documentNumber.trim()}` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
 
   const handleDownloadPdf = async () => {
     setDownloadingPdf(true);
@@ -110,6 +127,7 @@ export function DocumentSnapshotRenderer({
       const pdfBytes = await buildRealPdfBytes({
         snapshot,
         folio,
+        documentNumber,
         verificationCode,
         title,
         isSampleWatermark,
@@ -137,6 +155,7 @@ export function DocumentSnapshotRenderer({
       const html = await buildPrintableSnapshotHtml({
         snapshot,
         folio,
+        documentNumber,
         verificationCode,
         title,
         isSampleWatermark,
@@ -214,10 +233,24 @@ export function DocumentSnapshotRenderer({
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2 bg-canvas border border-hairline px-3.5 py-2.5 rounded-sm print:hidden">
           <div className="text-xs text-ink-muted min-w-0">
             <span className="font-semibold text-navy-deep">{title}</span>
-            <span className="mx-1.5 text-slate-300">·</span>
-            <span className="font-mono">{folio}</span>
+            {identifierSummary && (
+              <>
+                <span className="mx-1.5 text-slate-300">·</span>
+                <span className="font-mono">{identifierSummary}</span>
+              </>
+            )}
             <span className="mx-1.5 text-slate-300">·</span>
             <span>{pages.length} pág.</span>
+            {(formattedExpirationDate || expiresAtISO || validitySummary) && (
+              <>
+                <span className="mx-1.5 text-slate-300">·</span>
+                <span>
+                  {formattedExpirationDate || expiresAtISO
+                    ? `Vence: ${formattedExpirationDate || expiresAtISO}`
+                    : validitySummary}
+                </span>
+              </>
+            )}
             {isSampleWatermark && (
               <>
                 <span className="mx-1.5 text-slate-300">·</span>

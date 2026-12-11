@@ -86,7 +86,6 @@ export function CreateStatusForm({
 
   // Bloque 2: Espacios Mi Espacio
   const [grantsSections, setGrantsSections] = useState<InstitutionalMemberSectionKey[]>([]);
-  const [grantsCitizenTier, setGrantsCitizenTier] = useState(false);
 
   // Bloque 3: Condiciones de acceso
   const [accessConditions, setAccessConditions] =
@@ -118,7 +117,6 @@ export function CreateStatusForm({
       setRequiresPublicVerification(false);
       setTechnicalNotes('');
       setGrantsSections([]);
-      setGrantsCitizenTier(false);
       setAccessConditions(getDefaultAccessConditions());
       setAssignmentMode('manual');
       setAutomaticRule(createDefaultAutoRule());
@@ -152,9 +150,6 @@ export function CreateStatusForm({
               (t): t is InstitutionalMemberSectionKey => t !== 'citizen',
             );
     setGrantsSections(Array.from(new Set(derivedSections)));
-    setGrantsCitizenTier(
-      Boolean(editingStatus.grantsMemberDocTiers?.includes('citizen')),
-    );
 
     setAccessConditions(
       editingStatus.accessConditions
@@ -295,7 +290,7 @@ export function CreateStatusForm({
           technicalNotes: technicalNotes.trim(),
         },
         grantsInstitutionalSections: grantsSections,
-        grantsCitizenTier,
+        grantsCitizenTier: false,
         accessConditions,
         assignmentMode,
         automaticRule: {
@@ -597,23 +592,13 @@ export function CreateStatusForm({
           })}
         </div>
 
-        <div className="pt-2 border-t border-hairline">
-          <label className="inline-flex items-start gap-2.5 text-xs text-ink cursor-pointer">
-            <input
-              type="checkbox"
-              checked={grantsCitizenTier}
-              onChange={(e) => setGrantsCitizenTier(e.target.checked)}
-              className="mt-0.5 shrink-0"
-            />
-            <span>
-              <strong className="font-medium">
-                Habilitar nivel documental ciudadano en Mis Documentos
-              </strong>
-              <span className="block text-[11px] text-ink-muted mt-0.5">
-                Permite al titular acceder a servicios y documentos clasificados en el nivel ciudadano dentro de Mis Documentos.
-              </span>
-            </span>
-          </label>
+        <div className="pt-3 border-t border-hairline">
+          <div className="rounded-[4px] border border-hairline bg-canvas p-3 text-xs text-ink-muted leading-relaxed">
+            <strong className="font-semibold text-navy-deep block">
+              Separación conceptual respecto a Ciudadanía:
+            </strong>
+            El acceso al nivel documental ciudadano dentro de Mis Documentos depende exclusivamente de la ciudadanía aprobada en el padrón oficial (<span className="font-mono">isCitizen</span>). Ninguna condición institucional ni documento ordinario puede conceder ciudadanía ni nivel ciudadano por sí sola.
+          </div>
         </div>
       </section>
 

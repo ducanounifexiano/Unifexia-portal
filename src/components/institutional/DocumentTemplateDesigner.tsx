@@ -24,23 +24,32 @@ import {
   DOCUMENT_FONT_OPTIONS,
   DOCUMENT_PAGE_PRESETS,
   DOWNLOADABLE_TEMPLATE_VARIABLES,
-  INSTITUTIONAL_TEMPLATE_VARIABLES,
   buildImmutableRenderedSnapshot,
   buildResolvedVariableMap,
   createDefaultPageFromPreset,
+  getAvailableInstitutionalVariables,
   interpolateTemplateText,
   normalizeTemplatePages,
 } from '../../lib/documentUtils/documentRenderer';
+import {
+  computeDocumentExpirationDate,
+  getServerTodayIsoInTimezone,
+  serviceUsesDocumentNumber,
+  serviceUsesFolio,
+} from '../../lib/documentUtils/documentFormats';
 import { uploadProtectedFile } from '../../lib/firebase/storage';
 import { generateSafeId } from '../../lib/validation/schemas';
 import type {
+  DocumentDateConfig,
   DocumentFontFamily,
+  DocumentIdentificationMode,
   DocumentTemplateConfig,
   DocumentTemplateElement,
   DocumentTemplateElementKind,
   DocumentTemplatePage,
   DocumentTemplatePagePreset,
   DocumentTemplateVersionSnapshot,
+  DocumentValidityConfig,
   DynamicFormField,
   DynamicFormSection,
   GraphicSignatureRecord,
@@ -51,7 +60,11 @@ interface DocumentTemplateDesignerProps {
   templateConfig: DocumentTemplateConfig;
   onChangeTemplateConfig: (next: DocumentTemplateConfig) => void;
   documentTitle: string;
+  identificationMode?: DocumentIdentificationMode;
   folioPreview: string;
+  documentNumberPreview?: string;
+  dateConfig?: Partial<DocumentDateConfig>;
+  validityConfig?: Partial<DocumentValidityConfig>;
   verificationCodePreview?: string;
   issuerEntityName: string;
   issuerAuthorityName: string;
@@ -75,7 +88,11 @@ export function DocumentTemplateDesigner({
   templateConfig,
   onChangeTemplateConfig,
   documentTitle,
+  identificationMode,
   folioPreview,
+  documentNumberPreview = '',
+  dateConfig,
+  validityConfig,
   verificationCodePreview = 'UNX-MUESTRA-0000',
   issuerEntityName,
   issuerAuthorityName,
@@ -138,13 +155,29 @@ export function DocumentTemplateDesigner({
     selectedElement && (selectedElement.kind === 'text' || selectedElement.kind === 'variable'),
   );
 
+  const usesFolio = !includeFormVariables || serviceUsesFolio(identificationMode);
+  const usesDocumentNumber =
+    includeFormVariables && serviceUsesDocumentNumber(identificationMode);
+
   const availableTextVariables = useMemo(
     () =>
       (includeFormVariables
-        ? INSTITUTIONAL_TEMPLATE_VARIABLES
+        ? getAvailableInstitutionalVariables(identificationMode)
         : DOWNLOADABLE_TEMPLATE_VARIABLES
       ).filter((v) => v.kind === 'text'),
-    [includeFormVariables],
+    [includeFormVariables, identificationMode],
+  );
+
+  const institutionalDocVariables = useMemo(
+    () => availableTextVariables.filter((v) => v.token !== '{{destinatario}}'),
+    [availableTextVariables],
+  );
+  const recipientContextVariable = useMemo(
+    () =>
+      includeFormVariables
+        ? availableTextVariables.find((v) => v.token === '{{destinatario}}') || null
+        : null,
+    [includeFormVariables, availableTextVariables],
   );
 
   const syncPagesIntoConfig = (nextPages: DocumentTemplatePage[]) => {
@@ -444,15 +477,42 @@ export function DocumentTemplateDesigner({
 
   const designerPreviewSnapshot = useMemo(() => {
     const isPreview = !hideInternalPreviewToggle && designerViewMode === 'preview';
+    const previewFolio = usesFolio
+      ? folioPreview
+        ? isPreview
+          ? `${folioPreview}-MUESTRA`
+          : folioPreview
+        : ''
+      : '';
+    const previewDocNumber = usesDocumentNumber
+      ? documentNumberPreview
+        ? isPreview
+          ? `${documentNumberPreview}-M`
+          : documentNumberPreview
+        : ''
+      : '';
+    const previewIssueDate = getServerTodayIsoInTimezone(validityConfig?.timezone);
+    const fallbackSpecificExp = `${Number(previewIssueDate.slice(0, 4)) + 1}${previewIssueDate.slice(4)}`;
+    const previewExpEval = computeDocumentExpirationDate({
+      startDateISO: previewIssueDate,
+      config: validityConfig,
+      specificExpirationDateISO:
+        validityConfig?.mode === 'specific_date' ? fallbackSpecificExp : undefined,
+    });
     const sampleVars = buildResolvedVariableMap({
       issuerEntityName: issuerEntityName || 'Entidad Emisora',
       issuerAuthorityName: issuerAuthorityName || 'Autoridad Emisora',
       issuerAuthorityTitle: issuerAuthorityTitle || 'Cargo Oficial',
-      folio: isPreview ? `${folioPreview}-MUESTRA` : folioPreview,
+      folio: previewFolio,
+      documentNumber: previewDocNumber,
       verificationCode: verificationCodePreview,
-      issueDate: new Date().toISOString().slice(0, 10),
+      issueDate: previewIssueDate,
+      expiresAtISO: previewExpEval.valid ? previewExpEval.expiresAtISO : '',
+      validityConfig,
+      dateConfig,
       recipientFullName: includeFormVariables ? sampleRecipient : undefined,
       formValues: includeFormVariables ? sampleFormValues : undefined,
+      formFields: includeFormVariables ? formFields : undefined,
     });
     return buildImmutableRenderedSnapshot({
       templateConfig,
@@ -471,11 +531,17 @@ export function DocumentTemplateDesigner({
     issuerEntityName,
     issuerAuthorityName,
     issuerAuthorityTitle,
+    usesFolio,
+    usesDocumentNumber,
     folioPreview,
+    documentNumberPreview,
+    dateConfig,
+    validityConfig,
     verificationCodePreview,
     includeFormVariables,
     sampleRecipient,
     sampleFormValues,
+    formFields,
     designerViewMode,
     hideInternalPreviewToggle,
   ]);
@@ -648,7 +714,14 @@ export function DocumentTemplateDesigner({
             <div className={includeFormVariables ? 'xl:col-span-8 min-w-0' : 'xl:col-span-12 min-w-0'}>
               <DocumentSnapshotRenderer
                 snapshot={designerPreviewSnapshot}
-                folio={`${folioPreview}-MUESTRA`}
+                folio={usesFolio ? (folioPreview ? `${folioPreview}-MUESTRA` : '') : ''}
+                documentNumber={
+                  usesDocumentNumber
+                    ? documentNumberPreview
+                      ? `${documentNumberPreview}-M`
+                      : ''
+                    : ''
+                }
                 verificationCode={verificationCodePreview}
                 title={`${documentTitle} (Muestra)`}
                 isSampleWatermark
@@ -951,7 +1024,8 @@ export function DocumentTemplateDesigner({
 
               <DocumentSnapshotRenderer
                 snapshot={designerPreviewSnapshot}
-                folio={folioPreview}
+                folio={usesFolio ? folioPreview : ''}
+                documentNumber={usesDocumentNumber ? documentNumberPreview : ''}
                 verificationCode={verificationCodePreview}
                 title={documentTitle}
                 interactive={!readOnly}
@@ -1077,32 +1151,71 @@ export function DocumentTemplateDesigner({
                         ? `Haga clic en cualquier variable para insertarla dentro de «${selectedElement?.label}» en la posición del cursor.`
                         : 'Haga clic en una variable para añadirla como bloque independiente (o seleccione un bloque de texto para insertarla dentro).'}
                     </p>
-                    <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
-                      {availableTextVariables.map((v) => (
-                        <button
-                          key={v.token}
-                          type="button"
-                          onClick={() => handleVariableChipClick(v.token, v.label)}
-                          className="px-2 py-1 text-[11px] font-mono border border-hairline rounded-sm bg-canvas text-sovereign-blue hover:bg-white cursor-pointer"
-                          title={v.description}
-                        >
-                          {v.token}
-                        </button>
-                      ))}
-                      {includeFormVariables &&
-                        formFields.map((f) => (
-                          <button
-                            key={f.fieldId}
-                            type="button"
-                            onClick={() =>
-                              handleVariableChipClick(`{{${f.variableKey}}}`, f.label)
-                            }
-                            className="px-2 py-1 text-[11px] font-mono border border-gold-trim rounded-sm bg-canvas text-gold-dark hover:bg-white cursor-pointer"
-                            title={`Campo de formulario: ${f.label}`}
-                          >
-                            {`{{${f.variableKey}}}`}
-                          </button>
-                        ))}
+                    <div className="space-y-2.5 max-h-48 overflow-y-auto pr-0.5">
+                      <div>
+                        <div className="text-[10px] font-bold uppercase tracking-[0.06em] text-ink-muted mb-1">
+                          Variables institucionales del documento
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {institutionalDocVariables.map((v) => (
+                            <button
+                              key={v.token}
+                              type="button"
+                              onClick={() => handleVariableChipClick(v.token, v.label)}
+                              className="px-2 py-1 text-[11px] font-mono border border-hairline rounded-sm bg-canvas text-sovereign-blue hover:bg-white cursor-pointer"
+                              title={v.description}
+                            >
+                              {v.token}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {recipientContextVariable && (
+                        <div>
+                          <div className="text-[10px] font-bold uppercase tracking-[0.06em] text-navy-deep mb-1">
+                            Destinatario / titular (contexto de emisión o solicitud, independiente del formulario)
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleVariableChipClick(
+                                  recipientContextVariable.token,
+                                  recipientContextVariable.label,
+                                )
+                              }
+                              className="px-2 py-1 text-[11px] font-mono border border-sovereign-blue/50 rounded-sm bg-canvas text-navy-deep font-semibold hover:bg-white cursor-pointer"
+                              title={recipientContextVariable.description}
+                            >
+                              {recipientContextVariable.token}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {includeFormVariables && formFields.length > 0 && (
+                        <div>
+                          <div className="text-[10px] font-bold uppercase tracking-[0.06em] text-gold-dark mb-1">
+                            Campos del formulario del servicio
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {formFields.map((f) => (
+                              <button
+                                key={f.fieldId}
+                                type="button"
+                                onClick={() =>
+                                  handleVariableChipClick(`{{${f.variableKey}}}`, f.label)
+                                }
+                                className="px-2 py-1 text-[11px] font-mono border border-gold-trim rounded-sm bg-canvas text-gold-dark hover:bg-white cursor-pointer"
+                                title={`Campo de formulario: ${f.label}`}
+                              >
+                                {`{{${f.variableKey}}}`}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -1179,36 +1292,72 @@ export function DocumentTemplateDesigner({
                             Texto dinámico y tipografía
                           </div>
 
-                          <div className="space-y-1.5 bg-canvas border border-hairline p-2.5 rounded-sm">
+                          <div className="space-y-2 bg-canvas border border-hairline p-2.5 rounded-sm">
                             <div className="text-[11px] font-semibold text-navy-deep">
                               Insertar variable dentro del texto (en el cursor):
                             </div>
-                            <div className="flex flex-wrap gap-1 max-h-24 overflow-y-auto">
-                              {availableTextVariables.map((v) => (
-                                <button
-                                  key={`inline-${v.token}`}
-                                  type="button"
-                                  onClick={() => insertVariableIntoSelectedText(v.token)}
-                                  className="px-1.5 py-0.5 text-[10px] font-mono border border-hairline rounded-sm bg-surface text-sovereign-blue hover:bg-white cursor-pointer"
-                                  title={`${v.label}: ${v.description}`}
-                                >
-                                  + {v.token}
-                                </button>
-                              ))}
-                              {includeFormVariables &&
-                                formFields.map((f) => (
-                                  <button
-                                    key={`inline-${f.fieldId}`}
-                                    type="button"
-                                    onClick={() =>
-                                      insertVariableIntoSelectedText(`{{${f.variableKey}}}`)
-                                    }
-                                    className="px-1.5 py-0.5 text-[10px] font-mono border border-gold-trim rounded-sm bg-surface text-gold-dark hover:bg-white cursor-pointer"
-                                    title={`Insertar campo: ${f.label}`}
-                                  >
-                                    + {`{{${f.variableKey}}}`}
-                                  </button>
-                                ))}
+                            <div className="space-y-2 max-h-36 overflow-y-auto pr-0.5">
+                              <div>
+                                <div className="text-[9px] font-bold uppercase tracking-[0.06em] text-ink-muted mb-1">
+                                  Institucionales
+                                </div>
+                                <div className="flex flex-wrap gap-1">
+                                  {institutionalDocVariables.map((v) => (
+                                    <button
+                                      key={`inline-${v.token}`}
+                                      type="button"
+                                      onClick={() => insertVariableIntoSelectedText(v.token)}
+                                      className="px-1.5 py-0.5 text-[10px] font-mono border border-hairline rounded-sm bg-surface text-sovereign-blue hover:bg-white cursor-pointer"
+                                      title={`${v.label}: ${v.description}`}
+                                    >
+                                      + {v.token}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+
+                              {recipientContextVariable && (
+                                <div>
+                                  <div className="text-[9px] font-bold uppercase tracking-[0.06em] text-navy-deep mb-1">
+                                    Destinatario (general del titular)
+                                  </div>
+                                  <div className="flex flex-wrap gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        insertVariableIntoSelectedText(recipientContextVariable.token)
+                                      }
+                                      className="px-1.5 py-0.5 text-[10px] font-mono border border-sovereign-blue/50 rounded-sm bg-surface text-navy-deep font-semibold hover:bg-white cursor-pointer"
+                                      title={`${recipientContextVariable.label}: ${recipientContextVariable.description}`}
+                                    >
+                                      + {recipientContextVariable.token}
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+
+                              {includeFormVariables && formFields.length > 0 && (
+                                <div>
+                                  <div className="text-[9px] font-bold uppercase tracking-[0.06em] text-gold-dark mb-1">
+                                    Formulario
+                                  </div>
+                                  <div className="flex flex-wrap gap-1">
+                                    {formFields.map((f) => (
+                                      <button
+                                        key={`inline-${f.fieldId}`}
+                                        type="button"
+                                        onClick={() =>
+                                          insertVariableIntoSelectedText(`{{${f.variableKey}}}`)
+                                        }
+                                        className="px-1.5 py-0.5 text-[10px] font-mono border border-gold-trim rounded-sm bg-surface text-gold-dark hover:bg-white cursor-pointer"
+                                        title={`Insertar campo: ${f.label}`}
+                                      >
+                                        + {`{{${f.variableKey}}}`}
+                                      </button>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
                             </div>
                           </div>
 

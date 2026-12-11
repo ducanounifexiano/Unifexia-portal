@@ -853,14 +853,69 @@ export interface DocumentTemplateConfig {
   templateVersions?: DocumentTemplateVersionSnapshot[];
 }
 
+export type DocumentIdentificationMode =
+  | 'folio_only'
+  | 'document_number_only'
+  | 'both';
+
+export type DocumentNumberResetPolicy = 'never' | 'annual' | 'monthly';
+
+export type DocumentDateFormatPreset =
+  | 'iso'
+  | 'mdy_slash'
+  | 'dmy_slash'
+  | 'spanish_long'
+  | 'spanish_long_year'
+  | 'custom';
+
+export type DocumentValidityMode =
+  | 'indefinite'
+  | 'days'
+  | 'months'
+  | 'years'
+  | 'specific_date';
+
+export type IndefiniteExpirationDisplayMode =
+  | 'empty'
+  | 'indefinite_label'
+  | 'custom_text';
+
 export interface DocumentFolioConfig {
   prefix: string;
+  additionalText?: string;
+  includeYear?: boolean;
+  separator?: string;
   pattern: string;
   nextConsecutive: number;
   padding: number;
   annualReset: boolean;
   lastResetYear?: number;
   allowManualOverride: boolean;
+}
+
+export interface DocumentNumberConfig {
+  prefix: string;
+  additionalText?: string;
+  separator: string;
+  digitLength: number;
+  nextConsecutive: number;
+  resetPolicy: DocumentNumberResetPolicy;
+  pattern: string;
+  allowManualOverride: boolean;
+}
+
+export interface DocumentDateConfig {
+  preset: DocumentDateFormatPreset;
+  customPattern?: string;
+}
+
+export interface DocumentValidityConfig {
+  mode: DocumentValidityMode;
+  amount?: number;
+  timezone?: string;
+  indefiniteDisplayMode: IndefiniteExpirationDisplayMode;
+  indefiniteCustomText?: string;
+  allowManualOverride?: boolean;
 }
 
 export interface DocumentEmissionRules {
@@ -883,6 +938,29 @@ export interface DocumentServicePermissions {
   allowReissuerAdminUids: string[];
   allowedApplicantCategories: AccountCategory[];
   publicVisibilityNote: string;
+}
+
+export type DocumentServiceInstitutionalEffectsMode = 'none' | 'grant_statuses';
+export type DocumentServiceInstitutionalTriggerEvent =
+  | 'document_issued'
+  | 'application_approved'
+  | 'either';
+export type DocumentServiceReversalPolicy =
+  | 'status_default'
+  | 'keep_history_and_revoke'
+  | 'flag_review'
+  | 'keep_active';
+
+export interface DocumentServiceInstitutionalEffects {
+  mode: DocumentServiceInstitutionalEffectsMode;
+  grantStatusIds: string[];
+  triggerEvent: DocumentServiceInstitutionalTriggerEvent;
+  requiresPriorApproval: boolean;
+  reversalPolicy: DocumentServiceReversalPolicy;
+  allowOnReissue: boolean;
+  allowedGrantApproverCategories: AdminCategory[];
+  allowedGrantApproverAdminUids: string[];
+  notes?: string;
 }
 
 export interface DocumentServiceRecord {
@@ -909,10 +987,15 @@ export interface DocumentServiceRecord {
   requiresForm: boolean;
   formFields: DynamicFormField[];
   formSections?: DynamicFormSection[];
+  identificationMode?: DocumentIdentificationMode;
   folioConfig?: DocumentFolioConfig;
+  documentNumberConfig?: DocumentNumberConfig;
+  dateConfig?: DocumentDateConfig;
+  validityConfig?: DocumentValidityConfig;
   templateConfig: DocumentTemplateConfig;
   emissionConfig: DocumentEmissionRules;
   servicePermissions: DocumentServicePermissions;
+  institutionalEffects?: DocumentServiceInstitutionalEffects;
   migratedFromLegacyServiceId?: string;
   archivedAtISO?: string;
   archivedByUid?: string;
@@ -956,6 +1039,8 @@ export interface DocumentStatusHistoryEntry {
 export interface DocumentRecord {
   documentId: string;
   folio: string;
+  documentNumber?: string;
+  identificationMode?: DocumentIdentificationMode;
   verificationCode: string;
   sha256Checksum: string;
   title: string;
@@ -965,6 +1050,14 @@ export interface DocumentRecord {
   issuingAuthority: string;
   issuedByUid: string;
   issueDate: string;
+  validityStartDate?: string;
+  expiresAtISO?: string;
+  validityMode?: DocumentValidityMode;
+  validitySummary?: string;
+  dateFormatPreset?: DocumentDateFormatPreset;
+  dateFormatPattern?: string;
+  formattedIssueDate?: string;
+  formattedExpirationDate?: string;
   fileUrl: string;
   storagePath: string;
   status: 'active' | 'revoked' | 'draft';
@@ -981,6 +1074,7 @@ export interface DocumentRecord {
   renderedSnapshot?: RenderedDocumentSnapshot;
   templateVersionUsed?: number;
   folioOverridden?: boolean;
+  documentNumberOverridden?: boolean;
   folioOverrideReason?: string;
   reissuedFromDocumentId?: string;
   reissuedToDocumentId?: string;
@@ -1010,6 +1104,8 @@ export interface DocumentRecord {
 
 export interface DocumentVerificationRecord {
   folio: string;
+  documentNumber?: string;
+  identificationMode?: DocumentIdentificationMode;
   verificationCode: string;
   documentId: string;
   officeRecordId?: string;
@@ -1017,6 +1113,11 @@ export interface DocumentVerificationRecord {
   category: string;
   issuingAuthority: string;
   issueDate: string;
+  expiresAtISO?: string;
+  validityMode?: DocumentValidityMode;
+  validitySummary?: string;
+  formattedIssueDate?: string;
+  formattedExpirationDate?: string;
   sha256Checksum: string;
   status: 'active' | 'revoked' | 'superseded';
   statusReason?: string;

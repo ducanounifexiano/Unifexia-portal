@@ -637,14 +637,32 @@ export async function runAtomicCounterIncrement(input: {
   prefix: string;
   initialNextConsecutive: number;
   annualReset: boolean;
+  resetPolicy?: 'never' | 'annual' | 'monthly';
+  periodKey?: string;
   currentYear: number;
   updatedByUid: string;
   rawBearerToken: string;
-  collectionName?: 'documentCounters' | 'institutionalDocCounters';
+  collectionName?: 'documentCounters' | 'documentNumberCounters' | 'institutionalDocCounters';
   idFieldName?: 'serviceId' | 'typeId';
 }): Promise<{ ok: true; sequenceNumber: number; year: number } | { ok: false; error: string }> {
   const targetCollection = input.collectionName || 'documentCounters';
   const idField = input.idFieldName || 'serviceId';
+  const effectiveResetPolicy: 'never' | 'annual' | 'monthly' =
+    input.resetPolicy === 'never' ||
+    input.resetPolicy === 'annual' ||
+    input.resetPolicy === 'monthly'
+      ? input.resetPolicy
+      : input.annualReset
+        ? 'annual'
+        : 'never';
+  const effectivePeriodKey =
+    typeof input.periodKey === 'string' && input.periodKey.trim()
+      ? input.periodKey.trim().slice(0, 24)
+      : effectiveResetPolicy === 'annual'
+        ? String(input.currentYear)
+        : effectiveResetPolicy === 'monthly'
+          ? `${input.currentYear}-${String(new Date().getMonth() + 1).padStart(2, '0')}`
+          : 'all';
   const baseUrl = buildFirestoreDatabaseBaseUrl();
   const docUrl = buildFirestoreDocUrl(targetCollection, input.serviceId);
   const resourceName = buildFirestoreDocResourceName(targetCollection, input.serviceId);
@@ -692,7 +710,22 @@ export async function runAtomicCounterIncrement(input: {
         const decoded = decodeFirestoreDocument(snapJson);
         const storedCounter = Number(decoded.counter || 0);
         const storedYear = Number(decoded.year || 0);
-        if (input.annualReset && storedYear && storedYear !== input.currentYear) {
+        const storedPeriodKey =
+          typeof decoded.periodKey === 'string' && decoded.periodKey.trim()
+            ? decoded.periodKey.trim()
+            : storedYear
+              ? String(storedYear)
+              : '';
+        const shouldResetAnnual =
+          effectiveResetPolicy === 'annual' &&
+          ((storedPeriodKey && storedPeriodKey !== effectivePeriodKey) ||
+            (storedYear > 0 && storedYear !== input.currentYear));
+        const shouldResetMonthly =
+          effectiveResetPolicy === 'monthly' &&
+          storedCounter > 0 &&
+          storedPeriodKey !== effectivePeriodKey;
+
+        if (shouldResetAnnual || shouldResetMonthly) {
           nextSeq = 1;
         } else {
           nextSeq = Math.max(storedCounter + 1, Math.floor(input.initialNextConsecutive || 1));
@@ -704,14 +737,19 @@ export async function runAtomicCounterIncrement(input: {
         };
       }
 
-      const fields = encodeFirestoreFields({
+      const counterPayload: Record<string, unknown> = {
         [idField]: input.serviceId,
         prefix: input.prefix.slice(0, 48),
         counter: nextSeq,
         year: input.currentYear,
         updatedByUid: input.updatedByUid,
         updatedAtISO: new Date().toISOString(),
-      });
+      };
+      if (targetCollection !== 'institutionalDocCounters') {
+        counterPayload.periodKey = effectivePeriodKey;
+        counterPayload.resetPolicy = effectiveResetPolicy;
+      }
+      const fields = encodeFirestoreFields(counterPayload);
 
       const commitRes = await fetch(`${baseUrl}/documents:commit`, {
         method: 'POST',

@@ -1,18 +1,34 @@
 import { useEffect, useState } from 'react';
 
 interface QrVerificationPreviewProps {
-  folio: string;
+  folio?: string;
+  documentNumber?: string;
   verificationCode: string;
 }
 
 export function QrVerificationPreview({
-  folio,
+  folio = '',
+  documentNumber = '',
   verificationCode,
 }: QrVerificationPreviewProps) {
   const [dataUrl, setDataUrl] = useState<string>('');
-  const verifyPath = `/verificar?folio=${encodeURIComponent(folio)}&codigo=${encodeURIComponent(verificationCode)}`;
+  const params: string[] = [];
+  if (folio.trim()) {
+    params.push(`folio=${encodeURIComponent(folio.trim())}`);
+  }
+  if (documentNumber.trim()) {
+    params.push(`numero=${encodeURIComponent(documentNumber.trim())}`);
+  }
+  if (verificationCode.trim()) {
+    params.push(`codigo=${encodeURIComponent(verificationCode.trim())}`);
+  }
+  const verifyPath = params.length > 0 ? `/verificar?${params.join('&')}` : '/verificar';
   const fullUrl =
     typeof window !== 'undefined' ? `${window.location.origin}${verifyPath}` : verifyPath;
+
+  const caption = [folio.trim(), documentNumber.trim(), verificationCode.trim()]
+    .filter(Boolean)
+    .join(' · ');
 
   useEffect(() => {
     let active = true;
@@ -40,7 +56,7 @@ export function QrVerificationPreview({
       {dataUrl ? (
         <img
           src={dataUrl}
-          alt={`Código QR de verificación para folio ${folio}`}
+          alt={`Código QR de verificación${caption ? ` (${caption})` : ''}`}
           className="h-28 w-28"
         />
       ) : (
@@ -48,8 +64,8 @@ export function QrVerificationPreview({
           QR
         </div>
       )}
-      <span className="font-mono text-[11px] text-ink-muted break-all max-w-[140px]">
-        {folio} · {verificationCode}
+      <span className="font-mono text-[11px] text-ink-muted break-all max-w-[160px]">
+        {caption}
       </span>
     </div>
   );

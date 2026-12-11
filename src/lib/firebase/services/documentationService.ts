@@ -27,26 +27,53 @@ import {
   createDefaultTemplateConfig,
   normalizeTemplatePages,
 } from '../../documentUtils/documentRenderer';
+import {
+  buildDocumentNumberLookupKey,
+  createDefaultDateConfig,
+  createDefaultDocumentNumberConfig,
+  createDefaultValidityConfig,
+  normalizeDateConfig,
+  normalizeDocumentNumberConfig,
+  normalizeDocumentValidityConfig,
+  normalizeIdentificationMode,
+  serviceUsesDocumentNumber,
+  serviceUsesFolio,
+  validateDocumentNumberString,
+} from '../../documentUtils/documentFormats';
 import { deriveVisibilityScopeFromLocations } from '../../../components/institutional/TargetLocationPicker';
 import {
   buildAuditLogEntry,
   isIssuingResourceCurrentlyUsable,
 } from './centroFirmasHelperBridge';
 import { writeAuditLog } from './adminService';
-import { triggerAutomaticStatusForEvent } from './statusesService';
+import {
+  triggerAutomaticStatusForEvent,
+  type AutomaticStatusExecutionResult,
+} from './statusesService';
+import {
+  createDefaultServiceInstitutionalEffects,
+  normalizeServiceInstitutionalEffects,
+} from '../../statusRules';
 import { normalizeInstitutionalBrandName } from '../../portalTheme';
 import type {
   AccountCategory,
   DocServiceStatus,
   DocumentAccessTier,
   DocumentCategory,
+  DocumentDateConfig,
+  DocumentDateFormatPreset,
   DocumentEmissionRules,
   DocumentFolioConfig,
+  DocumentIdentificationMode,
+  DocumentNumberConfig,
   DocumentRecord,
+  DocumentServiceInstitutionalEffects,
   DocumentServicePermissions,
   DocumentServiceRecord,
   DocumentStatusHistoryEntry,
   DocumentTemplateConfig,
+  DocumentValidityConfig,
+  DocumentValidityMode,
   DynamicFormField,
   DynamicFormSection,
   GraphicSignatureRecord,
@@ -232,10 +259,15 @@ export async function createDocumentServiceShell(input: {
     requiresForm: false,
     formFields: [] as DynamicFormField[],
     formSections: [] as DynamicFormSection[],
+    identificationMode: 'folio_only' as DocumentIdentificationMode,
     folioConfig: createDefaultFolioConfig(initialPrefix),
+    documentNumberConfig: createDefaultDocumentNumberConfig('U'),
+    dateConfig: createDefaultDateConfig(),
+    validityConfig: createDefaultValidityConfig(),
     templateConfig: createDefaultTemplateConfig(input.name),
     emissionConfig: defaultEmission,
     servicePermissions: createDefaultServicePermissions(),
+    institutionalEffects: createDefaultServiceInstitutionalEffects(),
     orderIndex: 50,
     createdByUid: input.actorUid,
     updatedByUid: input.actorUid,
@@ -312,6 +344,25 @@ export async function saveDocumentServiceConfig(
   };
   nextEmission.folioPrefix = nextFolioConfig.prefix;
 
+  const nextIdentificationMode = normalizeIdentificationMode(
+    patch.identificationMode ?? service.identificationMode,
+  );
+  const nextDocNumConfig: DocumentNumberConfig = normalizeDocumentNumberConfig(
+    {
+      ...(service.documentNumberConfig || {}),
+      ...(patch.documentNumberConfig || {}),
+    },
+    'U',
+  );
+  const nextDateConfig: DocumentDateConfig = normalizeDateConfig({
+    ...(service.dateConfig || {}),
+    ...(patch.dateConfig || {}),
+  });
+  const nextValidityConfig: DocumentValidityConfig = normalizeDocumentValidityConfig({
+    ...(service.validityConfig || {}),
+    ...(patch.validityConfig || {}),
+  });
+
   const normalizedPages = normalizeTemplatePages(nextTemplate);
   const templateToSave: DocumentTemplateConfig = {
     ...nextTemplate,
@@ -323,6 +374,58 @@ export async function saveDocumentServiceConfig(
     backgroundColor: normalizedPages[0]?.backgroundColor || nextTemplate.backgroundColor,
     backgroundUrl: normalizedPages[0]?.backgroundUrl || nextTemplate.backgroundUrl,
   };
+
+  let validatedEffects: DocumentServiceInstitutionalEffects | undefined;
+  const shouldValidateEffects = patch.institutionalEffects !== undefined;
+  const candidateEffects = shouldValidateEffects
+    ? normalizeServiceInstitutionalEffects(patch.institutionalEffects)
+    : undefined;
+  const existingEffects = normalizeServiceInstitutionalEffects(service.institutionalEffects);
+  const effectsChanged =
+    Boolean(candidateEffects) &&
+    JSON.stringify(candidateEffects) !== JSON.stringify(existingEffects);
+
+  const token = await getIdTokenOrThrow();
+  const valRes = await fetch('/api/documents/validate-service-config', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      serviceId: service.serviceId,
+      identificationMode: nextIdentificationMode,
+      documentNumberConfig: nextDocNumConfig,
+      dateConfig: nextDateConfig,
+      validityConfig: nextValidityConfig,
+      ...(shouldValidateEffects &&
+      (effectsChanged || candidateEffects?.mode === 'grant_statuses')
+        ? { institutionalEffects: candidateEffects }
+        : {}),
+    }),
+  });
+  if (!valRes.ok) {
+    const err = (await valRes.json().catch(() => ({}))) as { error?: string };
+    throw new Error(
+      err.error ||
+        'El servidor rechazó la configuración del servicio documental.',
+    );
+  }
+  const valJson = (await valRes.json()) as {
+    institutionalEffects?: DocumentServiceInstitutionalEffects;
+    identificationMode?: DocumentIdentificationMode;
+    documentNumberConfig?: DocumentNumberConfig;
+    dateConfig?: DocumentDateConfig;
+    validityConfig?: DocumentValidityConfig;
+  };
+  if (shouldValidateEffects) {
+    validatedEffects = valJson.institutionalEffects ?? candidateEffects;
+  }
+
+  const finalIdMode = valJson.identificationMode ?? nextIdentificationMode;
+  const finalDocNumConfig = valJson.documentNumberConfig ?? nextDocNumConfig;
+  const finalDateConfig = valJson.dateConfig ?? nextDateConfig;
+  const finalValidityConfig = valJson.validityConfig ?? nextValidityConfig;
 
   const path = `documentServices/${service.serviceId}`;
   try {
@@ -377,13 +480,23 @@ export async function saveDocumentServiceConfig(
         requiresForm: patch.requiresForm ?? service.requiresForm,
         formFields: (patch.formFields ?? service.formFields).slice(0, 40),
         formSections: (patch.formSections ?? service.formSections ?? []).slice(0, 20),
+        identificationMode: finalIdMode,
         folioConfig: nextFolioConfig,
+        documentNumberConfig: finalDocNumConfig,
+        dateConfig: finalDateConfig,
+        validityConfig: finalValidityConfig,
         templateConfig: templateToSave,
         emissionConfig: nextEmission,
+        ...(validatedEffects !== undefined
+          ? { institutionalEffects: validatedEffects }
+          : {}),
         servicePermissions: patch.servicePermissions ?? service.servicePermissions,
         ...(nextStatus === 'archived'
           ? {
-              archivedAtISO: patch.archivedAtISO || service.archivedAtISO || new Date().toISOString(),
+              archivedAtISO:
+                patch.archivedAtISO ||
+                service.archivedAtISO ||
+                new Date().toISOString(),
               archivedByUid: patch.archivedByUid || service.archivedByUid || actorUid,
             }
           : {}),
@@ -467,7 +580,12 @@ export async function transitionDocumentServiceStatus(
 export async function validateServiceDeletionOnServer(serviceId: string): Promise<{
   canDelete: boolean;
   reason: string;
-  counts: { hasDocuments: boolean; hasApplications: boolean; issuedCounter: number };
+  counts: {
+    hasDocuments: boolean;
+    hasApplications: boolean;
+    issuedCounter: number;
+    issuedDocNumberCounter?: number;
+  };
 }> {
   const token = await getIdTokenOrThrow();
   const res = await fetch('/api/documents/validate-service-delete', {
@@ -487,7 +605,12 @@ export async function validateServiceDeletionOnServer(serviceId: string): Promis
   return (await res.json()) as {
     canDelete: boolean;
     reason: string;
-    counts: { hasDocuments: boolean; hasApplications: boolean; issuedCounter: number };
+    counts: {
+      hasDocuments: boolean;
+      hasApplications: boolean;
+      issuedCounter: number;
+      issuedDocNumberCounter?: number;
+    };
   };
 }
 
@@ -526,12 +649,19 @@ export async function deleteDocumentServiceSafe(
 export async function allocateNextFolioFromServer(
   serviceId: string,
   allowForReissue = false,
+  specificExpirationDate?: string,
 ): Promise<{
+  identificationMode: DocumentIdentificationMode;
   folio: string;
+  documentNumber: string;
   sequenceNumber: number;
+  docNumberSequenceNumber: number;
   year: number;
   serverIssueDate: string;
   serverIssuedAtISO: string;
+  expiresAtISO: string;
+  validityMode: DocumentValidityMode;
+  validitySummary: string;
 }> {
   const token = await getIdTokenOrThrow();
   const res = await fetch('/api/documents/next-folio', {
@@ -540,33 +670,70 @@ export async function allocateNextFolioFromServer(
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
     },
-    body: JSON.stringify({ serviceId, allowForReissue }),
+    body: JSON.stringify({ serviceId, allowForReissue, specificExpirationDate }),
   });
   if (!res.ok) {
     const err = (await res.json().catch(() => ({}))) as { error?: string };
     throw new Error(
-      err.error || 'No fue posible asignar el siguiente folio consecutivo del servicio.',
+      err.error ||
+        'No fue posible asignar el siguiente identificador oficial consecutivo del servicio.',
     );
   }
   return (await res.json()) as {
+    identificationMode: DocumentIdentificationMode;
     folio: string;
+    documentNumber: string;
     sequenceNumber: number;
+    docNumberSequenceNumber: number;
     year: number;
     serverIssueDate: string;
     serverIssuedAtISO: string;
+    expiresAtISO: string;
+    validityMode: DocumentValidityMode;
+    validitySummary: string;
   };
+}
+
+export async function checkIdentifierAvailabilityFromServer(input: {
+  folio?: string;
+  documentNumber?: string;
+  excludeDocId?: string;
+}): Promise<{ available: boolean; reason?: string }> {
+  const token = await getIdTokenOrThrow();
+  const res = await fetch('/api/documents/check-identifier-availability', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      folio: (input.folio || '').trim(),
+      documentNumber: (input.documentNumber || '').trim(),
+      excludeDocId: (input.excludeDocId || '').trim(),
+    }),
+  });
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(
+      err.error || 'No fue posible validar la disponibilidad del identificador en el servidor.',
+    );
+  }
+  return (await res.json()) as { available: boolean; reason?: string };
 }
 
 export async function issueDocumentFromService(input: {
   service: DocumentServiceRecord;
-  folio: string;
+  folio?: string;
+  documentNumber?: string;
   recipientFullName: string;
   recipientUid?: string;
   recipientReference?: string;
   recipientContactEmail?: string;
   issueDate: string;
+  specificExpirationDate?: string;
   accessTierOverride?: DocumentAccessTier;
   folioOverridden?: boolean;
+  documentNumberOverridden?: boolean;
   folioOverrideReason?: string;
   formValues: Record<string, string | boolean>;
   signatures: GraphicSignatureRecord[];
@@ -579,7 +746,9 @@ export async function issueDocumentFromService(input: {
   actorUid: string;
   actorEmail: string;
   operatorName: string;
-}): Promise<DocumentRecord> {
+}): Promise<
+  DocumentRecord & { statusExecution?: AutomaticStatusExecutionResult }
+> {
   assertTemplateHasNoForbiddenVariables(input.service.templateConfig);
 
   const effectiveAccessTier: DocumentAccessTier =
@@ -592,9 +761,26 @@ export async function issueDocumentFromService(input: {
     );
   }
 
-  const cleanFolio = sanitizeText(input.folio, 64).replace(/[^a-zA-Z0-9_-]/g, '-');
-  if (!cleanFolio || cleanFolio.length < 3) {
+  const identificationMode = normalizeIdentificationMode(input.service.identificationMode);
+  const usesFolio = serviceUsesFolio(identificationMode);
+  const usesDocNum = serviceUsesDocumentNumber(identificationMode);
+
+  const cleanFolio = usesFolio
+    ? sanitizeText(input.folio || '', 64).replace(/[^a-zA-Z0-9_-]/g, '-')
+    : '';
+  if (usesFolio && (!cleanFolio || cleanFolio.length < 3)) {
     throw new Error('El folio debe tener al menos 3 caracteres válidos.');
+  }
+
+  let cleanDocumentNumber = '';
+  if (usesDocNum) {
+    const checkDocNum = validateDocumentNumberString(input.documentNumber || '');
+    if (!checkDocNum.valid) {
+      throw new Error(
+        checkDocNum.reason || 'El número de documento no tiene un formato válido.',
+      );
+    }
+    cleanDocumentNumber = checkDocNum.normalized;
   }
 
   const serviceCats = normalizeServiceCategories(input.service);
@@ -647,7 +833,7 @@ export async function issueDocumentFromService(input: {
   const primaryDocCategory: DocumentCategory =
     serviceCats[0] || input.service.category;
 
-  // Validación estricta en servidor (acceso privado, unicidad folio, fecha oficial, override autorizado, firmas/sellos activos)
+  // Validación estricta en servidor (modalidad, identificadores, fechas, vigencia, override autorizado, firmas/sellos activos)
   const token = await getIdTokenOrThrow();
   const validateRes = await fetch('/api/documents/validate-issuance', {
     method: 'POST',
@@ -658,7 +844,9 @@ export async function issueDocumentFromService(input: {
     body: JSON.stringify({
       operation: input.operation,
       serviceId: input.service.serviceId,
+      identificationMode,
       folio: cleanFolio,
+      documentNumber: cleanDocumentNumber,
       title: input.service.name,
       category: primaryDocCategory,
       accessTier: effectiveAccessTier,
@@ -669,7 +857,9 @@ export async function issueDocumentFromService(input: {
       issuerEntityId: input.service.issuerEntityId || '',
       issuerAuthorityId: input.service.issuerAuthorityId || '',
       issueDate: input.issueDate,
+      specificExpirationDate: input.specificExpirationDate || '',
       folioOverridden: Boolean(input.folioOverridden),
+      documentNumberOverridden: Boolean(input.documentNumberOverridden),
       overrideReason: sanitizeText(input.folioOverrideReason || '', 400),
       signatureIds,
       sealIds,
@@ -685,12 +875,39 @@ export async function issueDocumentFromService(input: {
   }
 
   const integrity = (await validateRes.json()) as {
+    identificationMode?: DocumentIdentificationMode;
+    folio?: string;
+    documentNumber?: string;
     sha256Checksum: string;
     verificationCode: string;
     issueDate: string;
+    serverIssueDate?: string;
+    validityStartDate?: string;
+    expiresAtISO?: string;
+    validityMode?: DocumentValidityMode;
+    validitySummary?: string;
+    dateFormatPreset?: DocumentDateFormatPreset;
+    dateFormatPattern?: string;
+    formattedIssueDate?: string;
+    formattedExpirationDate?: string;
   };
 
+  const finalMode = integrity.identificationMode || identificationMode;
+  const finalFolio = serviceUsesFolio(finalMode)
+    ? integrity.folio || cleanFolio
+    : '';
+  const finalDocNumber = serviceUsesDocumentNumber(finalMode)
+    ? integrity.documentNumber || cleanDocumentNumber
+    : '';
   const finalIssueDate = sanitizeText(integrity.issueDate || input.issueDate, 40);
+  const finalExpiresAtISO = sanitizeText(integrity.expiresAtISO || '', 40);
+  const finalValidityStartDate = sanitizeText(
+    integrity.validityStartDate || finalIssueDate,
+    40,
+  );
+  const finalDateConfig = normalizeDateConfig(input.service.dateConfig);
+  const finalValidityConfig = normalizeDocumentValidityConfig(input.service.validityConfig);
+
   const documentId = generateSafeId('doc');
   const officeRecordId = generateSafeId('ofc');
   const logId = generateSafeId('log');
@@ -701,11 +918,16 @@ export async function issueDocumentFromService(input: {
     issuerEntityName: input.service.issuerEntityName,
     issuerAuthorityName: input.service.issuerAuthorityName,
     issuerAuthorityTitle: input.service.issuerAuthorityTitle,
-    folio: cleanFolio,
+    folio: finalFolio,
+    documentNumber: finalDocNumber,
     verificationCode: integrity.verificationCode,
     issueDate: finalIssueDate,
+    expiresAtISO: finalExpiresAtISO,
+    validityConfig: finalValidityConfig,
+    dateConfig: finalDateConfig,
     recipientFullName: input.recipientFullName,
     formValues: input.formValues,
+    formFields: input.service.formFields,
   });
 
   const renderedSnapshot = buildImmutableRenderedSnapshot({
@@ -730,13 +952,27 @@ export async function issueDocumentFromService(input: {
       : ('manual_module' as const);
 
   const cleanOverrideReason = sanitizeText(input.folioOverrideReason || '', 400);
-  const isOverridden = Boolean(input.folioOverridden) || finalIssueDate !== new Date().toISOString().slice(0, 10);
+  const isOverridden =
+    Boolean(input.folioOverridden) ||
+    Boolean(input.documentNumberOverridden) ||
+    Boolean(integrity.serverIssueDate && finalIssueDate !== integrity.serverIssueDate);
+
+  const primaryIdentifierLabel =
+    finalFolio && finalDocNumber
+      ? `folio ${finalFolio} y número ${finalDocNumber}`
+      : finalFolio
+        ? `folio ${finalFolio}`
+        : `número ${finalDocNumber}`;
+
+  const origIdentifierLabel = input.reissuedFromDocument
+    ? input.reissuedFromDocument.folio || input.reissuedFromDocument.documentNumber || input.reissuedFromDocument.documentId
+    : '';
 
   const statusNote = input.reissuedFromDocument
-    ? `Reexpedición de folio ${input.reissuedFromDocument.folio}: ${
+    ? `Reexpedición de ${origIdentifierLabel} (${primaryIdentifierLabel}): ${
         input.reissueReason || 'Actualización o reposición oficial'
       }.`
-    : `Emisión oficial desde servicio "${input.service.name}" por ${input.operatorName}.${
+    : `Emisión oficial (${primaryIdentifierLabel}) desde servicio "${input.service.name}" por ${input.operatorName}.${
         isOverridden && cleanOverrideReason
           ? ` [Sobrescritura autorizada: ${cleanOverrideReason}]`
           : ''
@@ -754,7 +990,9 @@ export async function issueDocumentFromService(input: {
 
   const docPayload = {
     documentId,
-    folio: cleanFolio,
+    folio: finalFolio,
+    ...(finalDocNumber ? { documentNumber: finalDocNumber } : {}),
+    identificationMode: finalMode,
     verificationCode: integrity.verificationCode,
     sha256Checksum: integrity.sha256Checksum,
     title: sanitizeText(input.service.name, 200),
@@ -769,6 +1007,14 @@ export async function issueDocumentFromService(input: {
     ),
     issuedByUid: input.actorUid,
     issueDate: finalIssueDate,
+    validityStartDate: finalValidityStartDate,
+    expiresAtISO: finalExpiresAtISO,
+    validityMode: integrity.validityMode || finalValidityConfig.mode,
+    validitySummary: sanitizeText(integrity.validitySummary || '', 160),
+    dateFormatPreset: integrity.dateFormatPreset || finalDateConfig.preset,
+    dateFormatPattern: sanitizeText(integrity.dateFormatPattern || '', 80),
+    formattedIssueDate: sanitizeText(integrity.formattedIssueDate || '', 120),
+    formattedExpirationDate: sanitizeText(integrity.formattedExpirationDate || '', 120),
     fileUrl: '',
     storagePath: '',
     status: 'active' as const,
@@ -786,7 +1032,8 @@ export async function issueDocumentFromService(input: {
     templateVersionUsed: input.service.templateConfig.templateVersion || 1,
     ...(isOverridden
       ? {
-          folioOverridden: true,
+          folioOverridden: Boolean(input.folioOverridden) || (Boolean(integrity.serverIssueDate) && finalIssueDate !== integrity.serverIssueDate),
+          ...(input.documentNumberOverridden ? { documentNumberOverridden: true } : {}),
           folioOverrideReason: cleanOverrideReason,
         }
       : {}),
@@ -820,7 +1067,9 @@ export async function issueDocumentFromService(input: {
   };
 
   const verificationPayload = {
-    folio: cleanFolio,
+    folio: finalFolio,
+    ...(finalDocNumber ? { documentNumber: finalDocNumber } : {}),
+    identificationMode: finalMode,
     verificationCode: integrity.verificationCode,
     documentId,
     officeRecordId,
@@ -828,6 +1077,11 @@ export async function issueDocumentFromService(input: {
     category: docPayload.category,
     issuingAuthority: docPayload.issuingAuthority,
     issueDate: docPayload.issueDate,
+    expiresAtISO: finalExpiresAtISO,
+    validityMode: docPayload.validityMode,
+    validitySummary: docPayload.validitySummary,
+    formattedIssueDate: docPayload.formattedIssueDate,
+    formattedExpirationDate: docPayload.formattedExpirationDate,
     sha256Checksum: integrity.sha256Checksum,
     status: 'active' as const,
     statusReason: '',
@@ -837,12 +1091,21 @@ export async function issueDocumentFromService(input: {
 
   const batch = writeBatch(db);
   batch.set(doc(db, 'documents', documentId), docPayload);
-  batch.set(doc(db, 'documentVerifications', cleanFolio), verificationPayload);
+  const verifLookupId = finalFolio || documentId;
+  batch.set(doc(db, 'documentVerifications', verifLookupId), verificationPayload);
   batch.set(doc(db, 'documentVerificationCodes', normalizedCode), verificationPayload);
+
+  if (finalDocNumber) {
+    const docNumKey = buildDocumentNumberLookupKey(finalDocNumber);
+    if (docNumKey) {
+      batch.set(doc(db, 'documentVerificationNumbers', docNumKey), verificationPayload);
+    }
+  }
 
   batch.set(doc(db, 'documentaryOffice', officeRecordId), {
     recordId: officeRecordId,
-    folio: cleanFolio,
+    folio: finalFolio || finalDocNumber || officeRecordId,
+    ...(finalDocNumber ? { documentNumber: finalDocNumber } : {}),
     recordType: 'issuance',
     linkedDocumentId: documentId,
     subject: `${docPayload.title} — ${docPayload.recipientFullName}`,
@@ -858,8 +1121,8 @@ export async function issueDocumentFromService(input: {
     const orig = input.reissuedFromDocument;
     const nextOrigStatus = input.annulOriginalOnReissue ? ('revoked' as const) : orig.status;
     const origReason = input.annulOriginalOnReissue
-      ? `Sustituido y anulado por reexpedición bajo el folio ${cleanFolio}.`
-      : `Reexpedido con copia vinculada bajo el folio ${cleanFolio}.`;
+      ? `Sustituido y anulado por reexpedición bajo ${primaryIdentifierLabel}.`
+      : `Reexpedido con copia vinculada bajo ${primaryIdentifierLabel}.`;
     const origHistory: DocumentStatusHistoryEntry[] = [
       ...(orig.statusHistory || []).slice(-48),
       {
@@ -883,11 +1146,12 @@ export async function issueDocumentFromService(input: {
     });
 
     if (input.annulOriginalOnReissue) {
-      const origVerSnap = await getDoc(doc(db, 'documentVerifications', orig.folio)).catch(
+      const origVerifKey = orig.folio || orig.documentId;
+      const origVerSnap = await getDoc(doc(db, 'documentVerifications', origVerifKey)).catch(
         () => null,
       );
       if (origVerSnap?.exists()) {
-        batch.update(doc(db, 'documentVerifications', orig.folio), {
+        batch.update(doc(db, 'documentVerifications', origVerifKey), {
           status: 'revoked',
           statusReason: origReason,
           statusChangedAtISO: issuedAtISO,
@@ -905,6 +1169,22 @@ export async function issueDocumentFromService(input: {
           statusChangedAtISO: issuedAtISO,
           updatedAt: serverTimestamp(),
         });
+      }
+      if (orig.documentNumber) {
+        const origDocNumKey = buildDocumentNumberLookupKey(orig.documentNumber);
+        if (origDocNumKey) {
+          const origNumSnap = await getDoc(
+            doc(db, 'documentVerificationNumbers', origDocNumKey),
+          ).catch(() => null);
+          if (origNumSnap?.exists()) {
+            batch.update(doc(db, 'documentVerificationNumbers', origDocNumKey), {
+              status: 'revoked',
+              statusReason: origReason,
+              statusChangedAtISO: issuedAtISO,
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
       }
     }
   }
@@ -933,10 +1213,10 @@ export async function issueDocumentFromService(input: {
       targetId: documentId,
       summary: `${
         input.reissuedFromDocument
-          ? `Reexpedición (folio anterior ${input.reissuedFromDocument.folio}) -> `
+          ? `Reexpedición (anterior ${origIdentifierLabel}) -> `
           : ''
-      }Emisión folio ${cleanFolio} (${docPayload.title}) para ${docPayload.recipientFullName}.${
-        isOverridden ? ` [Override folio/fecha: ${cleanOverrideReason}]` : ''
+      }Emisión ${primaryIdentifierLabel} (${docPayload.title}) para ${docPayload.recipientFullName}.${
+        isOverridden ? ` [Override identificador/fecha: ${cleanOverrideReason}]` : ''
       }`,
     }),
   );
@@ -948,16 +1228,37 @@ export async function issueDocumentFromService(input: {
   }
 
   // Disparadores automáticos de Estados Institucionales solo cuando el documento emitido es vigente ('active')
+  const combinedStatusExecution: AutomaticStatusExecutionResult = {
+    grantedNames: [],
+    reversedNames: [],
+    flaggedNames: [],
+    keptActiveByOtherSourceNames: [],
+    skippedReasons: [],
+  };
+
   if (docPayload.status === 'active' && ownerUid) {
-    await triggerAutomaticStatusForEvent({
-      triggerEventType: 'document_issued',
-      targetUid: ownerUid,
-      documentId,
-      serviceId: input.service.serviceId,
-      actorUid: input.actorUid,
-      actorEmail: input.actorEmail,
-      operatorName: input.operatorName,
-    }).catch(() => undefined);
+    try {
+      const issuedExec = await triggerAutomaticStatusForEvent({
+        triggerEventType: 'document_issued',
+        targetUid: ownerUid,
+        documentId,
+        serviceId: input.service.serviceId,
+        isReissue: Boolean(input.reissuedFromDocument),
+        actorUid: input.actorUid,
+        actorEmail: input.actorEmail,
+        operatorName: input.operatorName,
+      });
+      combinedStatusExecution.grantedNames.push(...issuedExec.grantedNames);
+      combinedStatusExecution.skippedReasons.push(...issuedExec.skippedReasons);
+      if (issuedExec.warning) {
+        combinedStatusExecution.warning = issuedExec.warning;
+      }
+    } catch (err) {
+      combinedStatusExecution.warning =
+        err instanceof Error
+          ? `Documento emitido, pero falló la evaluación de estados institucionales: ${err.message}`
+          : 'Documento emitido, pero falló la evaluación automática de estados institucionales.';
+    }
   }
   if (input.reissuedFromDocument && input.annulOriginalOnReissue) {
     const origTargetUid = (
@@ -966,19 +1267,48 @@ export async function issueDocumentFromService(input: {
       ''
     ).trim();
     if (origTargetUid) {
-      await triggerAutomaticStatusForEvent({
-        triggerEventType: 'document_annulled',
-        targetUid: origTargetUid,
-        documentId: input.reissuedFromDocument.documentId,
-        serviceId: input.reissuedFromDocument.serviceId || '',
-        actorUid: input.actorUid,
-        actorEmail: input.actorEmail,
-        operatorName: input.operatorName,
-      }).catch(() => undefined);
+      try {
+        const revExec = await triggerAutomaticStatusForEvent({
+          triggerEventType: 'document_annulled',
+          targetUid: origTargetUid,
+          documentId: input.reissuedFromDocument.documentId,
+          serviceId: input.reissuedFromDocument.serviceId || '',
+          actorUid: input.actorUid,
+          actorEmail: input.actorEmail,
+          operatorName: input.operatorName,
+        });
+        combinedStatusExecution.reversedNames.push(...revExec.reversedNames);
+        combinedStatusExecution.flaggedNames.push(...revExec.flaggedNames);
+        combinedStatusExecution.keptActiveByOtherSourceNames.push(
+          ...revExec.keptActiveByOtherSourceNames,
+        );
+        if (revExec.warning) {
+          combinedStatusExecution.warning = [
+            combinedStatusExecution.warning,
+            revExec.warning,
+          ]
+            .filter(Boolean)
+            .join(' ');
+        }
+      } catch (err) {
+        combinedStatusExecution.warning = [
+          combinedStatusExecution.warning,
+          err instanceof Error
+            ? `No se pudo evaluar la reversión de estados del documento sustituido: ${err.message}`
+            : 'No se pudo evaluar la reversión de estados del documento sustituido.',
+        ]
+          .filter(Boolean)
+          .join(' ');
+      }
     }
   }
 
-  return { ...docPayload, createdAt: null, updatedAt: null };
+  return {
+    ...docPayload,
+    createdAt: null,
+    updatedAt: null,
+    statusExecution: combinedStatusExecution,
+  };
 }
 
 export async function annulOrToggleIssuedDocumentStatus(input: {
@@ -988,7 +1318,7 @@ export async function annulOrToggleIssuedDocumentStatus(input: {
   actorUid: string;
   actorEmail: string;
   operatorName: string;
-}): Promise<void> {
+}): Promise<AutomaticStatusExecutionResult | undefined> {
   const token = await getIdTokenOrThrow();
   const checkRes = await fetch('/api/documents/validate-state-transition', {
     method: 'POST',
@@ -1037,7 +1367,8 @@ export async function annulOrToggleIssuedDocumentStatus(input: {
     updatedAt: serverTimestamp(),
   });
 
-  const verRef = doc(db, 'documentVerifications', input.document.folio);
+  const verifKey = input.document.folio || input.document.documentId;
+  const verRef = doc(db, 'documentVerifications', verifKey);
   const verSnap = await getDoc(verRef).catch(() => null);
   if (verSnap?.exists()) {
     batch.update(verRef, {
@@ -1060,6 +1391,29 @@ export async function annulOrToggleIssuedDocumentStatus(input: {
     });
   }
 
+  if (input.document.documentNumber) {
+    const docNumKey = buildDocumentNumberLookupKey(input.document.documentNumber);
+    if (docNumKey) {
+      const numRef = doc(db, 'documentVerificationNumbers', docNumKey);
+      const numSnap = await getDoc(numRef).catch(() => null);
+      if (numSnap?.exists()) {
+        batch.update(numRef, {
+          status: input.nextStatus,
+          statusReason: cleanReason,
+          statusChangedAtISO: nowISO,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+  }
+
+  const docIdentLabel =
+    input.document.folio && input.document.documentNumber
+      ? `Folio ${input.document.folio} / N° ${input.document.documentNumber}`
+      : input.document.folio
+        ? `Folio ${input.document.folio}`
+        : `N° ${input.document.documentNumber || input.document.documentId}`;
+
   const logId = generateSafeId('log');
   batch.set(
     doc(db, 'auditLogs', logId),
@@ -1072,7 +1426,7 @@ export async function annulOrToggleIssuedDocumentStatus(input: {
       module: 'documents',
       targetCollection: 'documents',
       targetId: input.document.documentId,
-      summary: `Folio ${input.document.folio} ${
+      summary: `${docIdentLabel} ${
         input.nextStatus === 'revoked' ? 'ANULADO' : 'REACTIVADO'
       }: ${cleanReason}`,
     }),
@@ -1094,14 +1448,29 @@ export async function annulOrToggleIssuedDocumentStatus(input: {
     ''
   ).trim();
   if (input.nextStatus === 'revoked' && targetUid) {
-    await triggerAutomaticStatusForEvent({
-      triggerEventType: 'document_annulled',
-      targetUid,
-      documentId: input.document.documentId,
-      serviceId: input.document.serviceId || '',
-      actorUid: input.actorUid,
-      actorEmail: input.actorEmail,
-      operatorName: input.operatorName,
-    }).catch(() => undefined);
+    try {
+      return await triggerAutomaticStatusForEvent({
+        triggerEventType: 'document_annulled',
+        targetUid,
+        documentId: input.document.documentId,
+        serviceId: input.document.serviceId || '',
+        actorUid: input.actorUid,
+        actorEmail: input.actorEmail,
+        operatorName: input.operatorName,
+      });
+    } catch (err) {
+      return {
+        grantedNames: [],
+        reversedNames: [],
+        flaggedNames: [],
+        keptActiveByOtherSourceNames: [],
+        skippedReasons: [],
+        warning:
+          err instanceof Error
+            ? `Documento anulado, pero falló la actualización de estados vinculados: ${err.message}`
+            : 'Documento anulado, pero falló la actualización de estados vinculados.',
+      };
+    }
   }
+  return undefined;
 }

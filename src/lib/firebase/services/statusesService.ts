@@ -2,6 +2,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   getDocs,
   query,
   serverTimestamp,
@@ -12,17 +13,16 @@ import { auth, db } from '../config';
 import { handleFirestoreError, OperationType } from '../errorHandler';
 import { generateSafeId, sanitizeText } from '../../validation/schemas';
 import {
-  resolveActiveStatusIdsForAccount,
-  resolveMemberTiersForAccount,
-} from '../../documentLabels';
-import {
+  buildStatusConsistencyReport,
+  computeUserDerivedStatusSnapshot,
   normalizeStatusCode,
-  resolveAssignmentEffectiveLifecycle,
+  type StatusConsistencyReport,
 } from '../../statusRules';
 import { buildAuditLogEntry } from './centroFirmasHelperBridge';
 import { writeAuditLog } from './adminService';
 import type {
   AccountCategory,
+  CitizenRecord,
   InstitutionalMemberSectionKey,
   InstitutionalStatusAccessConditions,
   InstitutionalStatusAssignmentMode,
@@ -138,11 +138,10 @@ export async function saveInstitutionalStatusDefinition(input: {
     validatedAtISO: string;
   };
 
+  // La ciudadanía (nivel 'citizen') depende exclusivamente de isCitizen === true.
+  // Los estados institucionales habilitan únicamente las secciones especializadas de Mi Espacio.
   const syncedTiers: MemberDocTier[] = Array.from(
-    new Set<MemberDocTier>([
-      ...(input.grantsCitizenTier ? (['citizen'] as MemberDocTier[]) : []),
-      ...validated.sanitizedSections,
-    ]),
+    new Set<MemberDocTier>(validated.sanitizedSections),
   ).slice(0, 8);
 
   const nowISO = validated.validatedAtISO || new Date().toISOString();
@@ -366,80 +365,84 @@ export async function deleteInstitutionalStatusSafely(input: {
   }
 }
 
-function buildUserSyncPayloadFromAssignments(
-  targetUser: UserAccountRecord,
-  allStatuses: InstitutionalStatusRecord[],
-  assignmentsForUser: StatusAssignmentRecord[],
-  todayISO: string = new Date().toISOString().slice(0, 10),
-) {
-  const activeAssignments = assignmentsForUser.filter((asg) => {
-    const stDef = allStatuses.find((s) => s.statusId === asg.statusId);
-    return (
-      resolveAssignmentEffectiveLifecycle(asg, todayISO) === 'active' &&
-      (!stDef || stDef.isActive)
+async function resolveLinkedCitizenDocId(
+  uid: string,
+  citizenRecordId?: string,
+): Promise<string | null> {
+  const cleanId = (citizenRecordId || '').trim();
+  if (cleanId) {
+    const snap = await getDoc(doc(db, 'citizens', cleanId)).catch(() => null);
+    if (snap?.exists()) {
+      return snap.id;
+    }
+  }
+  const qSnap = await getDocs(
+    query(collection(db, 'citizens'), where('uid', '==', uid)),
+  ).catch(() => null);
+  if (qSnap && !qSnap.empty) {
+    return qSnap.docs[0].id;
+  }
+  return null;
+}
+
+function appendUserCitizenAndExpiryToBatch(input: {
+  batch: ReturnType<typeof writeBatch>;
+  targetUser: UserAccountRecord;
+  linkedCitizenId: string | null;
+  allStatuses: InstitutionalStatusRecord[];
+  assignmentsForUser: StatusAssignmentRecord[];
+  todayISO?: string;
+  nowISO?: string;
+}) {
+  const todayISO = input.todayISO || new Date().toISOString().slice(0, 10);
+  const nowISO = input.nowISO || new Date().toISOString();
+  const derived = computeUserDerivedStatusSnapshot(
+    input.targetUser,
+    input.allStatuses,
+    input.assignmentsForUser,
+    todayISO,
+  );
+
+  for (const expAsgId of derived.expiredAssignmentIds) {
+    const existingAsg = input.assignmentsForUser.find(
+      (a) => a.assignmentId === expAsgId,
     );
+    if (!existingAsg) continue;
+    const nextHistory: StatusAssignmentHistoryEntry[] = [
+      ...(existingAsg.history || []).slice(-48),
+      {
+        action: 'expired',
+        atISO: nowISO,
+        byUid: 'system_auto',
+        byName: 'Control de Vigencia',
+        origin: 'automatic',
+        note: `Vigencia vencida al concluir el plazo (${existingAsg.validUntilISO}).`,
+      },
+    ];
+    input.batch.update(doc(db, 'institutionalStatusAssignments', expAsgId), {
+      status: 'expired',
+      history: nextHistory,
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  input.batch.update(doc(db, 'users', input.targetUser.uid), {
+    institutionalStatusId: derived.institutionalStatusId,
+    institutionalStatusIds: derived.institutionalStatusIds,
+    institutionalStatusLabel: derived.institutionalStatusLabel,
+    allowedDocTiers: derived.allowedDocTiers,
+    updatedAt: serverTimestamp(),
   });
 
-  const activeStatusIds = Array.from(
-    new Set(activeAssignments.map((a) => a.statusId)),
-  ).slice(0, 15);
+  if (input.linkedCitizenId) {
+    input.batch.update(doc(db, 'citizens', input.linkedCitizenId), {
+      institutionalStatusId: derived.institutionalStatusId,
+      institutionalStatusLabel: derived.institutionalStatusLabel,
+      updatedAt: serverTimestamp(),
+    });
+  }
 
-  const syntheticAccount = {
-    institutionalStatusId: activeStatusIds[0] || '',
-    institutionalStatusIds: activeStatusIds,
-    allowedDocTiers: [] as MemberDocTier[],
-  };
-
-  const resolvedSections = resolveActiveStatusIdsForAccount(
-    syntheticAccount,
-    allStatuses,
-    assignmentsForUser,
-    todayISO,
-  );
-  const derivedTiers = resolveMemberTiersForAccount(
-    {
-      institutionalStatusId: resolvedSections[0] || '',
-      institutionalStatusIds: resolvedSections,
-      allowedDocTiers: [],
-    },
-    allStatuses,
-    assignmentsForUser,
-    todayISO,
-  );
-
-  // Preservar nivel 'citizen' si el usuario es ciudadano aprobado o si alguno de sus estados vigentes lo otorga
-  const keepCitizen =
-    targetUser.isCitizen ||
-    activeAssignments.some((a) => a.grantsCitizenTierSnapshot) ||
-    derivedTiers.includes('citizen');
-
-  const finalTiers = Array.from(
-    new Set<MemberDocTier>([
-      ...(keepCitizen ? (['citizen'] as MemberDocTier[]) : []),
-      ...derivedTiers,
-    ]),
-  ).slice(0, 8);
-
-  const activeLabels = activeAssignments
-    .map(
-      (a) =>
-        allStatuses.find((s) => s.statusId === a.statusId)?.name ||
-        a.statusNameSnapshot,
-    )
-    .filter(Boolean);
-
-  return {
-    institutionalStatusId: activeStatusIds[0] || '',
-    institutionalStatusIds: activeStatusIds,
-    institutionalStatusLabel:
-      activeLabels.length > 0
-        ? activeLabels.join(' · ').slice(0, 120)
-        : targetUser.isCitizen
-          ? 'Ciudadano Aprobado'
-          : 'Sin condición institucional activa',
-    allowedDocTiers: finalTiers,
-    updatedAt: serverTimestamp(),
-  };
+  return derived;
 }
 
 export async function grantManualStatusAssignment(input: {
@@ -482,9 +485,13 @@ export async function grantManualStatusAssignment(input: {
     validatedAtISO: string;
   };
 
-  const existingAssignments = await fetchStatusAssignmentsForUser(
-    input.targetUser.uid,
-  );
+  const [existingAssignments, linkedCitizenId] = await Promise.all([
+    fetchStatusAssignmentsForUser(input.targetUser.uid),
+    resolveLinkedCitizenDocId(
+      input.targetUser.uid,
+      input.targetUser.citizenRecordId,
+    ),
+  ]);
   const assignmentId = generateSafeId('st_asg');
   const actorLabel = sanitizeText(
     validated.operatorName || input.operatorName || input.actorEmail,
@@ -498,9 +505,6 @@ export async function grantManualStatusAssignment(input: {
   const sections = Array.isArray(input.status.grantsInstitutionalSections)
     ? input.status.grantsInstitutionalSections
     : [];
-  const grantsCitizenTier =
-    Array.isArray(input.status.grantsMemberDocTiers) &&
-    input.status.grantsMemberDocTiers.includes('citizen');
 
   const assignmentDoc: Omit<StatusAssignmentRecord, 'createdAt' | 'updatedAt'> & {
     createdAt: ReturnType<typeof serverTimestamp>;
@@ -514,7 +518,7 @@ export async function grantManualStatusAssignment(input: {
     statusCode: normalizeStatusCode(input.status.code) || input.status.code,
     statusNameSnapshot: sanitizeText(input.status.name, 120),
     grantsSectionsSnapshot: sections,
-    grantsCitizenTierSnapshot: grantsCitizenTier,
+    grantsCitizenTierSnapshot: false,
     origin: 'manual',
     status: 'active',
     grantedByUid: input.actorUid,
@@ -540,15 +544,17 @@ export async function grantManualStatusAssignment(input: {
     ...existingAssignments,
     { ...assignmentDoc, createdAt: null, updatedAt: null } as StatusAssignmentRecord,
   ];
-  const userSync = buildUserSyncPayloadFromAssignments(
-    input.targetUser,
-    input.allStatuses,
-    nextAssignmentsForSync,
-  );
 
   const batch = writeBatch(db);
   batch.set(doc(db, 'institutionalStatusAssignments', assignmentId), assignmentDoc);
-  batch.update(doc(db, 'users', input.targetUser.uid), userSync);
+  appendUserCitizenAndExpiryToBatch({
+    batch,
+    targetUser: input.targetUser,
+    linkedCitizenId,
+    allStatuses: input.allStatuses,
+    assignmentsForUser: nextAssignmentsForSync,
+    nowISO,
+  });
   const logId = generateSafeId('log');
   batch.set(
     doc(db, 'auditLogs', logId),
@@ -622,9 +628,13 @@ export async function transitionStatusAssignmentLifecycle(input: {
     },
   ];
 
-  const existingAssignments = await fetchStatusAssignmentsForUser(
-    input.targetUser.uid,
-  );
+  const [existingAssignments, linkedCitizenId] = await Promise.all([
+    fetchStatusAssignmentsForUser(input.targetUser.uid),
+    resolveLinkedCitizenDocId(
+      input.targetUser.uid,
+      input.targetUser.citizenRecordId,
+    ),
+  ]);
   const updatedList = existingAssignments.map((a) =>
     a.assignmentId === input.assignment.assignmentId
       ? {
@@ -634,12 +644,6 @@ export async function transitionStatusAssignmentLifecycle(input: {
           history: nextHistory,
         }
       : a,
-  );
-
-  const userSync = buildUserSyncPayloadFromAssignments(
-    input.targetUser,
-    input.allStatuses,
-    updatedList,
   );
 
   const batch = writeBatch(db);
@@ -660,7 +664,14 @@ export async function transitionStatusAssignmentLifecycle(input: {
       updatedAt: serverTimestamp(),
     },
   );
-  batch.update(doc(db, 'users', input.targetUser.uid), userSync);
+  appendUserCitizenAndExpiryToBatch({
+    batch,
+    targetUser: input.targetUser,
+    linkedCitizenId,
+    allStatuses: input.allStatuses,
+    assignmentsForUser: updatedList,
+    nowISO,
+  });
 
   const logId = generateSafeId('log');
   batch.set(
@@ -689,6 +700,15 @@ export async function transitionStatusAssignmentLifecycle(input: {
   }
 }
 
+export interface AutomaticStatusExecutionResult {
+  grantedNames: string[];
+  reversedNames: string[];
+  flaggedNames: string[];
+  keptActiveByOtherSourceNames: string[];
+  skippedReasons: string[];
+  warning?: string;
+}
+
 export async function triggerAutomaticStatusForEvent(input: {
   triggerEventType:
     | InstitutionalStatusAutoEventType
@@ -698,12 +718,19 @@ export async function triggerAutomaticStatusForEvent(input: {
   serviceId?: string;
   applicationId?: string;
   applicationType?: string;
+  isReissue?: boolean;
   actorUid: string;
   actorEmail: string;
   operatorName?: string;
-}): Promise<{ grantedNames: string[]; reversedNames: string[] }> {
+}): Promise<AutomaticStatusExecutionResult> {
   if (!input.targetUid) {
-    return { grantedNames: [], reversedNames: [] };
+    return {
+      grantedNames: [],
+      reversedNames: [],
+      flaggedNames: [],
+      keptActiveByOtherSourceNames: [],
+      skippedReasons: ['Sin cuenta destinataria asociada.'],
+    };
   }
 
   const token = await getIdTokenOrThrow();
@@ -720,11 +747,22 @@ export async function triggerAutomaticStatusForEvent(input: {
       serviceId: input.serviceId || '',
       applicationId: input.applicationId || '',
       applicationType: input.applicationType || '',
+      isReissue: input.isReissue === true,
     }),
   });
 
   if (!evalRes.ok) {
-    return { grantedNames: [], reversedNames: [] };
+    const err = (await evalRes.json().catch(() => ({}))) as { error?: string };
+    return {
+      grantedNames: [],
+      reversedNames: [],
+      flaggedNames: [],
+      keptActiveByOtherSourceNames: [],
+      skippedReasons: [],
+      warning:
+        err.error ||
+        'No fue posible evaluar los efectos automáticos de Estados Institucionales.',
+    };
   }
 
   const evalData = (await evalRes.json()) as {
@@ -740,21 +778,21 @@ export async function triggerAutomaticStatusForEvent(input: {
       triggerReferenceId: string;
       triggerDocumentFolio: string;
       triggerServiceId: string;
+      triggerSource?: 'status_rule' | 'service_effect';
     }>;
     toReverse: Array<{
       assignmentId: string;
       statusId: string;
       statusName: string;
       behavior: 'keep_history_and_revoke' | 'flag_review' | 'keep_active';
+      hasOtherActiveSource?: boolean;
     }>;
+    skippedReasons?: string[];
   };
 
-  if (
-    (!evalData.toGrant || evalData.toGrant.length === 0) &&
-    (!evalData.toReverse || evalData.toReverse.length === 0)
-  ) {
-    return { grantedNames: [], reversedNames: [] };
-  }
+  const skippedReasons = Array.isArray(evalData.skippedReasons)
+    ? evalData.skippedReasons
+    : [];
 
   const [allStatusesSnap, userSnap, existingAsg] = await Promise.all([
     getDocs(collection(db, 'institutionalStatuses')),
@@ -763,27 +801,47 @@ export async function triggerAutomaticStatusForEvent(input: {
   ]);
 
   if (userSnap.empty) {
-    return { grantedNames: [], reversedNames: [] };
+    return {
+      grantedNames: [],
+      reversedNames: [],
+      flaggedNames: [],
+      keptActiveByOtherSourceNames: [],
+      skippedReasons: [
+        ...skippedReasons,
+        'La cuenta destinataria no fue localizada en /users.',
+      ],
+    };
   }
 
   const targetUser = userSnap.docs[0].data() as UserAccountRecord;
   const allStatuses = allStatusesSnap.docs.map(
     (d) => d.data() as InstitutionalStatusRecord,
   );
+  const linkedCitizenId = await resolveLinkedCitizenDocId(
+    targetUser.uid,
+    targetUser.citizenRecordId,
+  );
+  const todayISO = new Date().toISOString().slice(0, 10);
   const nowISO = new Date().toISOString();
   const batch = writeBatch(db);
   const grantedNames: string[] = [];
   const reversedNames: string[] = [];
+  const flaggedNames: string[] = [];
+  const keptActiveByOtherSourceNames: string[] = [];
   let updatedAssignments = [...existingAsg];
 
   for (const grant of evalData.toGrant || []) {
     const assignmentId = generateSafeId('st_auto');
+    const sourcePrefix =
+      grant.triggerSource === 'service_effect'
+        ? 'Efecto institucional del servicio documental'
+        : 'Automatización institucional';
     const eventNote =
       input.triggerEventType === 'document_issued'
-        ? `Asignación automática al emitirse el documento folio ${grant.triggerDocumentFolio || grant.triggerReferenceId}.`
+        ? `${sourcePrefix} al emitirse el documento folio ${grant.triggerDocumentFolio || grant.triggerReferenceId}.`
         : input.triggerEventType === 'citizenship_approved'
-          ? `Asignación automática tras aprobación de ciudadanía (${grant.triggerReferenceId}).`
-          : `Asignación automática tras aprobación de trámite (${grant.triggerReferenceId}).`;
+          ? `${sourcePrefix} tras aprobación de ciudadanía (${grant.triggerReferenceId}).`
+          : `${sourcePrefix} tras aprobación de trámite (${grant.triggerReferenceId}).`;
 
     const record = {
       assignmentId,
@@ -794,11 +852,16 @@ export async function triggerAutomaticStatusForEvent(input: {
       statusCode: grant.statusCode,
       statusNameSnapshot: grant.statusName,
       grantsSectionsSnapshot: grant.grantsSections,
-      grantsCitizenTierSnapshot: grant.grantsCitizenTier,
+      grantsCitizenTierSnapshot: false,
       origin: 'automatic' as const,
       status: 'active' as const,
       grantedByUid: 'system_auto',
-      grantedByName: 'Automatización institucional',
+      grantedByName: sanitizeText(
+        grant.triggerSource === 'service_effect'
+          ? input.operatorName || 'Servicio Documental Autorizado'
+          : 'Automatización institucional',
+        120,
+      ),
       triggerEventType:
         input.triggerEventType === 'document_annulled'
           ? 'document_issued'
@@ -814,8 +877,11 @@ export async function triggerAutomaticStatusForEvent(input: {
         {
           action: 'granted' as const,
           atISO: nowISO,
-          byUid: 'system_auto',
-          byName: 'Automatización institucional',
+          byUid: input.actorUid,
+          byName: sanitizeText(
+            input.operatorName || 'Automatización institucional',
+            120,
+          ),
           origin: 'automatic' as const,
           note: eventNote,
         },
@@ -844,7 +910,7 @@ export async function triggerAutomaticStatusForEvent(input: {
         module: 'statuses',
         targetCollection: 'institutionalStatusAssignments',
         targetId: assignmentId,
-        summary: `Asignación automática de "${grant.statusName}" a @${targetUser.username}: ${eventNote}`,
+        summary: `Asignación automática (${grant.triggerSource || 'status_rule'}) de "${grant.statusName}" a @${targetUser.username}: ${eventNote}`,
       }),
     );
   }
@@ -856,18 +922,24 @@ export async function triggerAutomaticStatusForEvent(input: {
     );
     if (!existing) continue;
 
+    const multiSourceSuffix = rev.hasOtherActiveSource
+      ? ' La cuenta conserva esta condición vigente por otra asignación o respaldo activo.'
+      : '';
     const note =
       rev.behavior === 'flag_review'
-        ? 'Documento origen anulado: condición marcada para revisión administrativa.'
-        : 'Documento origen anulado: condición retirada automáticamente conservando historial.';
+        ? `Documento origen anulado: condición marcada para revisión administrativa.${multiSourceSuffix}`
+        : `Documento origen anulado: asignación retirada automáticamente conservando historial.${multiSourceSuffix}`;
 
     const nextHistory: StatusAssignmentHistoryEntry[] = [
       ...(existing.history || []).slice(-48),
       {
         action: rev.behavior === 'flag_review' ? 'review_flagged' : 'revoked',
         atISO: nowISO,
-        byUid: 'system_auto',
-        byName: 'Automatización institucional',
+        byUid: input.actorUid,
+        byName: sanitizeText(
+          input.operatorName || 'Automatización institucional',
+          120,
+        ),
         origin: 'automatic',
         note,
       },
@@ -880,6 +952,7 @@ export async function triggerAutomaticStatusForEvent(input: {
         history: nextHistory,
         updatedAt: serverTimestamp(),
       });
+      flaggedNames.push(rev.statusName);
     } else {
       batch.update(doc(db, 'institutionalStatusAssignments', rev.assignmentId), {
         status: 'revoked',
@@ -896,7 +969,11 @@ export async function triggerAutomaticStatusForEvent(input: {
       updatedAssignments = updatedAssignments.map((a) =>
         a.assignmentId === rev.assignmentId ? { ...a, status: 'revoked' } : a,
       );
-      reversedNames.push(rev.statusName);
+      if (rev.hasOtherActiveSource) {
+        keptActiveByOtherSourceNames.push(rev.statusName);
+      } else {
+        reversedNames.push(rev.statusName);
+      }
     }
 
     const logId = generateSafeId('log');
@@ -919,17 +996,159 @@ export async function triggerAutomaticStatusForEvent(input: {
     );
   }
 
-  if (grantedNames.length > 0 || reversedNames.length > 0) {
-    const userSync = buildUserSyncPayloadFromAssignments(
+  const preDerived = computeUserDerivedStatusSnapshot(
+    targetUser,
+    allStatuses,
+    updatedAssignments,
+    todayISO,
+  );
+  const needsSync =
+    grantedNames.length > 0 ||
+    reversedNames.length > 0 ||
+    flaggedNames.length > 0 ||
+    keptActiveByOtherSourceNames.length > 0 ||
+    preDerived.expiredAssignmentIds.length > 0;
+
+  if (needsSync) {
+    appendUserCitizenAndExpiryToBatch({
+      batch,
       targetUser,
+      linkedCitizenId,
       allStatuses,
-      updatedAssignments,
-    );
-    batch.update(doc(db, 'users', targetUser.uid), userSync);
+      assignmentsForUser: updatedAssignments,
+      todayISO,
+      nowISO,
+    });
+    await batch.commit();
   }
 
+  return {
+    grantedNames,
+    reversedNames,
+    flaggedNames,
+    keptActiveByOtherSourceNames,
+    skippedReasons,
+  };
+}
+
+export async function runLiveStatusConsistencyAudit(): Promise<{
+  report: StatusConsistencyReport;
+  users: UserAccountRecord[];
+  citizens: CitizenRecord[];
+  statuses: InstitutionalStatusRecord[];
+  assignments: StatusAssignmentRecord[];
+}> {
+  const [usersSnap, citizensSnap, statusesSnap, assignmentsSnap] = await Promise.all([
+    getDocs(collection(db, 'users')),
+    getDocs(collection(db, 'citizens')),
+    getDocs(collection(db, 'institutionalStatuses')),
+    getDocs(collection(db, 'institutionalStatusAssignments')),
+  ]);
+
+  const users = usersSnap.docs.map((d) => d.data() as UserAccountRecord);
+  const citizens = citizensSnap.docs.map((d) => d.data() as CitizenRecord);
+  const statuses = statusesSnap.docs.map((d) => d.data() as InstitutionalStatusRecord);
+  const assignments = assignmentsSnap.docs.map(
+    (d) => d.data() as StatusAssignmentRecord,
+  );
+
+  return {
+    report: buildStatusConsistencyReport({ users, citizens, statuses, assignments }),
+    users,
+    citizens,
+    statuses,
+    assignments,
+  };
+}
+
+export async function reconcileSafeUserStatusMirrors(input: {
+  targetUids?: string[];
+  actorUid: string;
+  actorEmail: string;
+  operatorName: string;
+}): Promise<{
+  updatedUsersCount: number;
+  updatedCitizensCount: number;
+  expiredAssignmentsCount: number;
+  reportAfter: StatusConsistencyReport;
+}> {
+  const live = await runLiveStatusConsistencyAudit();
+  const requestedSet =
+    Array.isArray(input.targetUids) && input.targetUids.length > 0
+      ? new Set(input.targetUids)
+      : null;
+
+  const targetSafeUids = live.report.safeReconcilableUids.filter(
+    (uid) => !requestedSet || requestedSet.has(uid),
+  );
+
+  if (targetSafeUids.length === 0) {
+    return {
+      updatedUsersCount: 0,
+      updatedCitizensCount: 0,
+      expiredAssignmentsCount: 0,
+      reportAfter: live.report,
+    };
+  }
+
+  const citizenById = new Map(live.citizens.map((c) => [c.citizenId, c]));
+  const citizenByUid = new Map(live.citizens.map((c) => [c.uid, c]));
+  const actorLabel = sanitizeText(input.operatorName || input.actorEmail, 120);
+  const todayISO = new Date().toISOString().slice(0, 10);
+  const nowISO = new Date().toISOString();
+
+  let updatedUsersCount = 0;
+  let updatedCitizensCount = 0;
+  let expiredAssignmentsCount = 0;
+
+  const batch = writeBatch(db);
+  for (const uid of targetSafeUids.slice(0, 80)) {
+    const user = live.users.find((u) => u.uid === uid);
+    if (!user) continue;
+    const userAsgs = live.assignments.filter((a) => a.uid === uid);
+    const linkedCitizen =
+      (user.citizenRecordId ? citizenById.get(user.citizenRecordId) : undefined) ||
+      citizenByUid.get(user.uid) ||
+      null;
+
+    const derived = appendUserCitizenAndExpiryToBatch({
+      batch,
+      targetUser: user,
+      linkedCitizenId: linkedCitizen?.citizenId || null,
+      allStatuses: live.statuses,
+      assignmentsForUser: userAsgs,
+      todayISO,
+      nowISO,
+    });
+    updatedUsersCount += 1;
+    if (linkedCitizen) updatedCitizensCount += 1;
+    expiredAssignmentsCount += derived.expiredAssignmentIds.length;
+  }
+
+  const logId = generateSafeId('log');
+  batch.set(
+    doc(db, 'auditLogs', logId),
+    buildAuditLogEntry({
+      logId,
+      actorUid: input.actorUid,
+      actorEmail: input.actorEmail,
+      operatorName: actorLabel,
+      action: 'reconcile_status_mirrors',
+      module: 'statuses',
+      targetCollection: 'users',
+      targetId: targetSafeUids[0] || 'bulk_sync',
+      summary: `Reconciliación segura no destructiva: ${updatedUsersCount} cuenta(s), ${updatedCitizensCount} expediente(s) ciudadanos y ${expiredAssignmentsCount} asignación(es) vencida(s) sincronizadas.`,
+    }),
+  );
+
   await batch.commit();
-  return { grantedNames, reversedNames };
+  const after = await runLiveStatusConsistencyAudit();
+  return {
+    updatedUsersCount,
+    updatedCitizensCount,
+    expiredAssignmentsCount,
+    reportAfter: after.report,
+  };
 }
 
 export async function checkMemberServiceStatusEligibility(
@@ -950,6 +1169,8 @@ export async function checkMemberServiceStatusEligibility(
   const err = (await res.json().catch(() => ({}))) as { error?: string };
   return {
     eligible: false,
-    error: err.error || 'No cumple las condiciones institucionales requeridas para este servicio.',
+    error:
+      err.error ||
+      'No cumple las condiciones institucionales requeridas para este servicio.',
   };
 }

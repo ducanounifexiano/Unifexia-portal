@@ -297,7 +297,7 @@ export function resolveMemberTiersForAccount(
   account: Pick<
     UserAccountRecord,
     'institutionalStatusId' | 'institutionalStatusIds' | 'allowedDocTiers'
-  > | null | undefined,
+  > & { isCitizen?: boolean } | null | undefined,
   allStatuses: InstitutionalStatusRecord[],
   assignments?: StatusAssignmentRecord[],
   todayISO: string = new Date().toISOString().slice(0, 10),
@@ -309,18 +309,9 @@ export function resolveMemberTiersForAccount(
     todayISO,
   );
   const tiers = new Set<MemberDocTier>(sections);
-  const activeIds = resolveActiveStatusIdsForAccount(
-    account,
-    allStatuses,
-    assignments,
-    todayISO,
-  );
-  if (
-    activeIds.some((id) => {
-      const st = allStatuses.find((s) => s.statusId === id);
-      return st?.isActive && st.grantsMemberDocTiers?.includes('citizen');
-    })
-  ) {
+  // La ciudadanía (y el acceso a documentos de nivel 'citizen') depende exclusivamente
+  // de isCitizen === true; ninguna condición o estado institucional concede ciudadanía.
+  if (account?.isCitizen === true) {
     tiers.add('citizen');
   }
   if (sections.includes('religious')) {

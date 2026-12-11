@@ -4,7 +4,9 @@ import {
   ChevronDown,
   ChevronUp,
   Plus,
+  RefreshCw,
   Search,
+  ShieldCheck,
   UserCheck,
   X,
 } from 'lucide-react';
@@ -17,6 +19,8 @@ import {
 } from '../../../../lib/documentLabels';
 import {
   grantManualStatusAssignment,
+  reconcileSafeUserStatusMirrors,
+  runLiveStatusConsistencyAudit,
   transitionStatusAssignmentLifecycle,
 } from '../../../../lib/firebase/services/statusesService';
 import {
@@ -25,6 +29,7 @@ import {
   computeValidUntilISO,
   evaluateStatusAccessConditions,
   resolveAssignmentEffectiveLifecycle,
+  type StatusConsistencyReport,
 } from '../../../../lib/statusRules';
 import type {
   InstitutionalStatusRecord,
@@ -85,6 +90,12 @@ export function AccountRegistryView({
   } | null>(null);
   const [transitionReason, setTransitionReason] = useState('');
   const [transitionBusy, setTransitionBusy] = useState(false);
+
+  // Auditoría y reconciliación segura de consistencia
+  const [auditOpen, setAuditOpen] = useState(false);
+  const [auditBusy, setAuditBusy] = useState(false);
+  const [reconcilingBusy, setReconcilingBusy] = useState(false);
+  const [auditReport, setAuditReport] = useState<StatusConsistencyReport | null>(null);
 
   const assignmentsByUid = useMemo(() => {
     const map = new Map<string, StatusAssignmentRecord[]>();
@@ -264,9 +275,53 @@ export function AccountRegistryView({
     }
   };
 
+  const handleRunConsistencyAudit = async () => {
+    setAuditOpen(true);
+    setAuditBusy(true);
+    try {
+      const res = await runLiveStatusConsistencyAudit();
+      setAuditReport(res.report);
+    } catch (err) {
+      onFeedback(
+        'err',
+        err instanceof Error
+          ? err.message
+          : 'No fue posible ejecutar la auditoría de consistencia.',
+      );
+    } finally {
+      setAuditBusy(false);
+    }
+  };
+
+  const handleReconcileSafeMirrors = async () => {
+    setReconcilingBusy(true);
+    try {
+      const res = await reconcileSafeUserStatusMirrors({
+        actorUid,
+        actorEmail,
+        operatorName,
+      });
+      setAuditReport(res.reportAfter);
+      onFeedback(
+        'ok',
+        `Reconciliación segura completada: ${res.updatedUsersCount} cuenta(s), ${res.updatedCitizensCount} expediente(s) ciudadanos y ${res.expiredAssignmentsCount} vencimiento(s) sincronizados sin eliminar registros.`,
+      );
+      await onRefresh();
+    } catch (err) {
+      onFeedback(
+        'err',
+        err instanceof Error
+          ? err.message
+          : 'No fue posible ejecutar la reconciliación segura de espejos.',
+      );
+    } finally {
+      setReconcilingBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-5 min-w-0">
-      {/* ELEMENTO 1: Otorgar condición/estado */}
+      {/* ELEMENTO 1: Otorgar condición/estado + Auditoría de consistencia */}
       <div className="space-y-4 min-w-0">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <button
@@ -286,7 +341,136 @@ export function AccountRegistryView({
               </>
             )}
           </button>
+
+          <button
+            type="button"
+            disabled={auditBusy}
+            onClick={() => {
+              if (auditOpen && auditReport) {
+                setAuditOpen(false);
+              } else {
+                void handleRunConsistencyAudit();
+              }
+            }}
+            className="inline-flex items-center gap-2 min-h-[42px] rounded-[4px] border border-hairline bg-surface px-4 py-2 text-xs font-medium text-navy-deep hover:bg-surface-muted transition-colors disabled:opacity-50"
+          >
+            <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>
+              {auditBusy
+                ? 'Auditando consistencia...'
+                : auditOpen
+                  ? 'Ocultar auditoría de consistencia'
+                  : 'Auditoría y reconciliación de consistencia'}
+            </span>
+          </button>
         </div>
+
+        {auditOpen && (
+          <div className="rounded-[4px] border border-hairline bg-surface-muted p-4 sm:p-5 space-y-4 min-w-0 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-hairline pb-3">
+              <div>
+                <h4 className="font-serif text-lg font-semibold text-ink">
+                  Auditoría de consistencia y espejos institucionales
+                </h4>
+                <p className="text-ink-muted mt-0.5">
+                  Diagnóstico no destructivo de /users, /citizens e /institutionalStatusAssignments. No borra expedientes ni documentos.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={auditBusy}
+                  onClick={() => void handleRunConsistencyAudit()}
+                  className="inline-flex items-center gap-1.5 min-h-[36px] rounded-[4px] border border-hairline bg-surface px-3 py-1.5 font-medium text-ink hover:bg-canvas disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${auditBusy ? 'animate-spin' : ''}`} />
+                  <span>Reanalizar</span>
+                </button>
+                {auditReport && auditReport.safeReconcilableUids.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={reconcilingBusy}
+                    onClick={() => void handleReconcileSafeMirrors()}
+                    className="inline-flex items-center gap-1.5 min-h-[36px] rounded-[4px] bg-accent px-3 py-1.5 font-medium text-accent-ink hover:bg-accent-hover disabled:opacity-50"
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    <span>
+                      {reconcilingBusy
+                        ? 'Sincronizando...'
+                        : `Reconciliar espejos seguros (${auditReport.safeReconcilableUids.length})`}
+                    </span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {auditReport && (
+              <div className="space-y-3">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                  <div className="rounded-[4px] border border-hairline bg-surface p-2.5">
+                    <span className="text-ink-muted block text-[11px]">Cuentas evaluadas</span>
+                    <strong className="font-mono text-sm text-ink">
+                      {auditReport.checkedUsers}
+                    </strong>
+                  </div>
+                  <div className="rounded-[4px] border border-hairline bg-surface p-2.5">
+                    <span className="text-ink-muted block text-[11px]">Padrón ciudadano</span>
+                    <strong className="font-mono text-sm text-ink">
+                      {auditReport.checkedCitizens}
+                    </strong>
+                  </div>
+                  <div className="rounded-[4px] border border-hairline bg-surface p-2.5">
+                    <span className="text-ink-muted block text-[11px]">
+                      Desincronías seguras
+                    </span>
+                    <strong className="font-mono text-sm text-navy-deep">
+                      {auditReport.safeReconcilableUids.length} cuenta(s)
+                    </strong>
+                  </div>
+                  <div className="rounded-[4px] border border-hairline bg-surface p-2.5">
+                    <span className="text-ink-muted block text-[11px]">
+                      Revisión manual requerida
+                    </span>
+                    <strong className="font-mono text-sm text-danger">
+                      {auditReport.manualReviewCount} hallazgo(s)
+                    </strong>
+                  </div>
+                </div>
+
+                {auditReport.anomalies.length === 0 ? (
+                  <p className="text-green font-medium">
+                    Consistencia verificada: todos los espejos de usuarios, fichas ciudadanas y asignaciones vigentes coinciden sin anomalías.
+                  </p>
+                ) : (
+                  <div className="space-y-1.5 max-h-60 overflow-y-auto border border-hairline bg-surface p-3 rounded-[4px]">
+                    {auditReport.anomalies.slice(0, 30).map((item) => (
+                      <div
+                        key={item.id}
+                        className="flex flex-wrap items-start justify-between gap-2 border-b border-hairline/60 last:border-b-0 pb-1.5 last:pb-0"
+                      >
+                        <span className="text-ink break-words flex-1 min-w-0">
+                          <span className="font-mono text-[10px] uppercase mr-1.5 text-ink-muted">
+                            [{item.kind}]
+                          </span>
+                          {item.summary}
+                        </span>
+                        <span
+                          className={`font-mono text-[10px] shrink-0 ${
+                            item.safeAutoReconcilable ? 'text-navy-deep' : 'text-danger'
+                          }`}
+                        >
+                          {item.safeAutoReconcilable
+                            ? 'Auto-reconciliable'
+                            : 'Revisión manual'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         {grantOpen && (
           <form
@@ -579,9 +763,14 @@ export function AccountRegistryView({
                             )
                             .join(' · ')
                         : 'Solo Mis Documentos'}
-                      {account.isCitizen || resolvedTiers.includes('citizen')
-                        ? ' (nivel ciudadano)'
-                        : ''}
+                      {account.isCitizen ? ' (nivel ciudadano)' : ''}
+                      {!account.isCitizen &&
+                      (account.allowedDocTiers || []).includes('citizen') ? (
+                        <span className="text-danger font-medium">
+                          {' '}
+                          · [Alerta: caché ciudadana residual]
+                        </span>
+                      ) : null}
                     </p>
                   </div>
                 </div>
@@ -680,15 +869,23 @@ export function AccountRegistryView({
                       {legacyFallbackIds.map((legacyId) => {
                         const stDef = statuses.find((s) => s.statusId === legacyId);
                         const isActiveInSync = activeIds.includes(legacyId);
+                        const isCitizenMarker = legacyId === 'citizen_active';
                         return (
                           <div
                             key={`legacy-${account.uid}-${legacyId}`}
                             className="rounded-[4px] border border-hairline bg-canvas p-3 text-xs text-ink-muted"
                           >
                             <strong className="text-ink">
-                              {stDef?.name || legacyId}
+                              {isCitizenMarker
+                                ? 'Ciudadano Aprobado (marcador heredado de ciudadanía)'
+                                : stDef?.name || legacyId}
                             </strong>{' '}
-                            · {isActiveInSync ? 'Activa (referencia heredada)' : 'Inactiva (referencia heredada)'}
+                            ·{' '}
+                            {isCitizenMarker
+                              ? 'Referencia histórica de ciudadanía (no equivale a condición de catálogo)'
+                              : isActiveInSync
+                                ? 'Activa (referencia heredada sin asignación trazable)'
+                                : 'Inactiva (referencia heredada sin asignación trazable)'}
                           </div>
                         );
                       })}

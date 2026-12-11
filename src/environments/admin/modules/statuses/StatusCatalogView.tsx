@@ -280,9 +280,6 @@ export function StatusCatalogView({
                     <span className="text-ink font-medium">
                       {sectionNames.length > 0 ? sectionNames.join(' · ') : 'Sin espacios especializados'}
                     </span>
-                    {st.grantsMemberDocTiers?.includes('citizen')
-                      ? ' · Nivel ciudadano'
-                      : ''}
                   </p>
 
                   {st.automaticRule?.enabled && (
@@ -430,9 +427,6 @@ export function StatusCatalogView({
                         k,
                     )
                     .join(' · ') || 'Ningún espacio especializado'}
-                  {consultStatus.grantsMemberDocTiers?.includes('citizen')
-                    ? ' · Nivel ciudadano en Mis Documentos'
-                    : ''}
                 </p>
               </div>
 
@@ -525,6 +519,42 @@ export function StatusCatalogView({
                       {requiring.map((svc) => (
                         <li key={svc.serviceId}>
                           {svc.name} ({svc.code})
+                        </li>
+                      ))}
+                    </ul>
+                  );
+                })()}
+              </div>
+
+              <div className="border-t border-hairline pt-3 space-y-1">
+                <p className="font-semibold text-navy-deep uppercase tracking-wider text-[11px]">
+                  Servicios documentales que conceden esta condición (Efectos institucionales)
+                </p>
+                {(() => {
+                  const granting = docServices.filter(
+                    (svc) =>
+                      svc.institutionalEffects?.mode === 'grant_statuses' &&
+                      svc.institutionalEffects.grantStatusIds.includes(
+                        consultStatus.statusId,
+                      ),
+                  );
+                  if (granting.length === 0) {
+                    return (
+                      <p className="text-ink-muted">
+                        Ningún servicio documental concede esta condición desde su configuración institucional.
+                      </p>
+                    );
+                  }
+                  return (
+                    <ul className="space-y-1 text-ink">
+                      {granting.map((svc) => (
+                        <li key={svc.serviceId}>
+                          {svc.name} ({svc.code}) · Disparador:{' '}
+                          {svc.institutionalEffects?.triggerEvent === 'application_approved'
+                            ? 'Al aprobar solicitud'
+                            : svc.institutionalEffects?.triggerEvent === 'either'
+                              ? 'Aprobación o emisión'
+                              : 'Al emitir documento'}
                         </li>
                       ))}
                     </ul>

@@ -14,6 +14,10 @@ import {
   VERIFICATION_STATUS_LABELS,
 } from '../../../lib/documentLabels';
 import {
+  getServerTodayIsoInTimezone,
+  isDocumentExpiredByDate,
+} from '../../../lib/documentUtils/documentFormats';
+import {
   verifyDocumentByIdentifier,
   type DocumentVerificationMatchResult,
 } from '../../../lib/firebase/services/portalService';
@@ -22,6 +26,7 @@ import type { PortalPageConfigRecord } from '../../../types/portal';
 interface VerificationSectionProps {
   pageConfig?: PortalPageConfigRecord | null;
   initialFolio?: string;
+  initialDocumentNumber?: string;
   initialCode?: string;
   onNavigate?: (path: string) => void;
 }
@@ -29,10 +34,12 @@ interface VerificationSectionProps {
 export function VerificationSection({
   pageConfig,
   initialFolio = '',
+  initialDocumentNumber = '',
   initialCode = '',
   onNavigate,
 }: VerificationSectionProps) {
   const [folioInput, setFolioInput] = useState(initialFolio);
+  const [docNumberInput, setDocNumberInput] = useState(initialDocumentNumber);
   const [codeInput, setCodeInput] = useState(initialCode);
   const [isSearching, setIsSearching] = useState(false);
   const [hasSearched, setHasSearched] = useState(false);
@@ -45,13 +52,18 @@ export function VerificationSection({
     pageConfig?.replaceDefaultContent && pageConfig.sections.some((s) => s.isVisible),
   );
 
-  const runLookup = async (folioToCheck: string, codeToCheck: string) => {
+  const runLookup = async (
+    folioToCheck: string,
+    docNumberToCheck: string,
+    codeToCheck: string,
+  ) => {
     const cleanFolio = folioToCheck.trim();
+    const cleanDocNumber = docNumberToCheck.trim();
     const cleanCode = codeToCheck.trim();
 
-    if (!cleanFolio && !cleanCode) {
+    if (!cleanFolio && !cleanDocNumber && !cleanCode) {
       setErrorMsg(
-        'Ingrese el folio oficial del documento, su código único de verificación, o ambos.',
+        'Ingrese el folio oficial, el número de documento o el código único de verificación (o cualquier combinación de ellos).',
       );
       setHasSearched(false);
       setMatchResult(null);
@@ -63,6 +75,7 @@ export function VerificationSection({
     try {
       const outcome = await verifyDocumentByIdentifier({
         folio: cleanFolio,
+        documentNumber: cleanDocNumber,
         verificationCode: cleanCode,
       });
       setMatchResult(outcome);
@@ -80,22 +93,30 @@ export function VerificationSection({
 
   useEffect(() => {
     setFolioInput(initialFolio);
+    setDocNumberInput(initialDocumentNumber);
     setCodeInput(initialCode);
-    if (initialFolio.trim() || initialCode.trim()) {
-      void runLookup(initialFolio, initialCode);
+    if (initialFolio.trim() || initialDocumentNumber.trim() || initialCode.trim()) {
+      void runLookup(initialFolio, initialDocumentNumber, initialCode);
     }
-  }, [initialFolio, initialCode]);
+  }, [initialFolio, initialDocumentNumber, initialCode]);
 
   const matchedRecord =
     matchResult && matchResult.outcome === 'matched' ? matchResult.record : null;
+  const todayIso = getServerTodayIsoInTimezone();
+  const isMatchedExpiredByDate = Boolean(
+    matchedRecord &&
+      matchedRecord.status === 'active' &&
+      isDocumentExpiredByDate(matchedRecord.expiresAtISO, todayIso),
+  );
 
   const handleVerifyReplacement = (replacementFolio: string) => {
     setFolioInput(replacementFolio);
+    setDocNumberInput('');
     setCodeInput('');
     if (onNavigate) {
       onNavigate(`/verificar?folio=${encodeURIComponent(replacementFolio)}`);
     } else {
-      void runLookup(replacementFolio, '');
+      void runLookup(replacementFolio, '', '');
     }
   };
 
@@ -121,18 +142,29 @@ export function VerificationSection({
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            void runLookup(folioInput, codeInput);
+            void runLookup(folioInput, docNumberInput, codeInput);
           }}
           className="rounded-[4px] border border-hairline bg-surface p-4 sm:p-8 space-y-5 shadow-[0_1px_3px_rgba(11,25,44,0.03)]"
         >
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <label className="block space-y-1.5 text-sm min-w-0">
               <span className="font-medium text-ink">Folio oficial</span>
               <input
                 type="text"
                 value={folioInput}
                 onChange={(e) => setFolioInput(e.target.value)}
-                placeholder="Ej. UNX-DOC-2026-001"
+                placeholder="Ej. UNX-DOC-2026-0001"
+                className="rounded-[4px] w-full px-3.5 py-2.5 border border-hairline bg-canvas text-ink font-mono text-sm min-h-[44px]"
+              />
+            </label>
+
+            <label className="block space-y-1.5 text-sm min-w-0">
+              <span className="font-medium text-ink">Número de documento</span>
+              <input
+                type="text"
+                value={docNumberInput}
+                onChange={(e) => setDocNumberInput(e.target.value)}
+                placeholder="Ej. U 3344478"
                 className="rounded-[4px] w-full px-3.5 py-2.5 border border-hairline bg-canvas text-ink font-mono text-sm min-h-[44px]"
               />
             </label>
@@ -150,7 +182,7 @@ export function VerificationSection({
           </div>
 
           <p className="text-xs text-ink-muted leading-relaxed">
-            Puede realizar la búsqueda indicando únicamente el folio oficial, únicamente el código único de verificación, o ambos campos para validación cruzada.
+            Puede realizar la búsqueda indicando únicamente el folio oficial, el número de documento alfanumérico, el código único de verificación, o combinar varios campos para validación cruzada.
           </p>
 
           {errorMsg && (
@@ -194,7 +226,7 @@ export function VerificationSection({
                     Documento no encontrado en el registro oficial
                   </h2>
                   <p className="text-sm text-ink-muted leading-relaxed">
-                    El folio o código ingresado no corresponde a ningún documento oficial registrado en el Registro y Base de Datos del Ducanado Republicano Samaritano Soberano de Unifexia. Verifique que los caracteres sean exactos.
+                    El folio, número de documento o código ingresado no corresponde a ningún documento oficial registrado en el Registro y Base de Datos del Ducanado Republicano Samaritano Soberano de Unifexia. Verifique que los caracteres sean exactos.
                   </p>
                 </div>
               </div>
@@ -208,10 +240,10 @@ export function VerificationSection({
                 />
                 <div className="space-y-1.5 min-w-0">
                   <h2 className="font-serif text-xl font-semibold text-ink">
-                    Inconsistencia entre folio y código de verificación
+                    Inconsistencia entre los identificadores ingresados
                   </h2>
                   <p className="text-sm text-ink-muted leading-relaxed">
-                    El folio y el código único de verificación ingresados no coinciden entre sí en el registro oficial. El documento no puede validarse con datos discordantes.
+                    El folio, número de documento y/o código único de verificación ingresados no corresponden al mismo registro oficial. El documento no puede validarse con datos discordantes.
                   </p>
                 </div>
               </div>
@@ -220,12 +252,12 @@ export function VerificationSection({
             {matchedRecord && (
               <div className="space-y-5">
                 <div className="flex items-start gap-3">
-                  {matchedRecord.status === 'active' ? (
+                  {matchedRecord.status === 'active' && !isMatchedExpiredByDate ? (
                     <CheckCircle2
                       className="h-6 w-6 text-green shrink-0 mt-0.5"
                       aria-hidden="true"
                     />
-                  ) : matchedRecord.status === 'superseded' ? (
+                  ) : matchedRecord.status === 'superseded' || isMatchedExpiredByDate ? (
                     <AlertTriangle
                       className="h-6 w-6 text-amber-700 shrink-0 mt-0.5"
                       aria-hidden="true"
@@ -240,7 +272,9 @@ export function VerificationSection({
                     <div className="flex flex-wrap items-center gap-2">
                       <h2 className="font-serif text-2xl font-semibold text-ink">
                         {matchedRecord.status === 'active'
-                          ? 'Documento auténtico y vigente'
+                          ? isMatchedExpiredByDate
+                            ? 'Documento auténtico — Vigencia expirada'
+                            : 'Documento auténtico y vigente'
                           : matchedRecord.status === 'superseded'
                             ? 'Documento auténtico histórico — Sustituido por una versión posterior'
                             : 'Documento anulado / revocado (sin vigencia)'}
@@ -248,7 +282,12 @@ export function VerificationSection({
                     </div>
                     <p className="text-sm text-ink-muted leading-relaxed">
                       {matchedRecord.status === 'active'
-                        ? 'Confirmado directamente contra el Registro Documental Oficial del Ducanado Republicano Samaritano Soberano de Unifexia.'
+                        ? isMatchedExpiredByDate
+                          ? `Documento confirmado en el Registro Oficial sin revocación administrativa, pero su plazo de vigencia concluyó el ${
+                              matchedRecord.formattedExpirationDate ||
+                              matchedRecord.expiresAtISO
+                            }.`
+                          : 'Confirmado directamente contra el Registro Documental Oficial del Ducanado Republicano Samaritano Soberano de Unifexia.'
                         : matchedRecord.status === 'superseded'
                           ? 'Este documento existió y fue emitido oficialmente, pero ha sido sustituido por una versión más reciente y ya no corresponde a la versión vigente.'
                           : 'Este documento figura en el archivo histórico del Registro Oficial, pero su vigencia fue formalmente anulada o revocada.'}
@@ -313,12 +352,22 @@ export function VerificationSection({
                 )}
 
                 <dl className="divide-y divide-hairline border-t border-hairline text-sm">
-                  <div className="py-3 grid grid-cols-1 sm:grid-cols-3 gap-2">
-                    <dt className="text-ink-muted">Folio oficial</dt>
-                    <dd className="sm:col-span-2 font-mono font-semibold text-ink tabular-nums break-all">
-                      {matchedRecord.folio}
-                    </dd>
-                  </div>
+                  {matchedRecord.folio?.trim() && (
+                    <div className="py-3 grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <dt className="text-ink-muted">Folio oficial</dt>
+                      <dd className="sm:col-span-2 font-mono font-semibold text-ink tabular-nums break-all">
+                        {matchedRecord.folio}
+                      </dd>
+                    </div>
+                  )}
+                  {matchedRecord.documentNumber?.trim() && (
+                    <div className="py-3 grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <dt className="text-ink-muted">Número de documento</dt>
+                      <dd className="sm:col-span-2 font-mono font-semibold text-ink tabular-nums break-all">
+                        {matchedRecord.documentNumber}
+                      </dd>
+                    </div>
+                  )}
                   <div className="py-3 grid grid-cols-1 sm:grid-cols-3 gap-2">
                     <dt className="text-ink-muted">Código de verificación</dt>
                     <dd className="sm:col-span-2 font-mono font-semibold text-accent tabular-nums break-all">
@@ -345,9 +394,51 @@ export function VerificationSection({
                   <div className="py-3 grid grid-cols-1 sm:grid-cols-3 gap-2">
                     <dt className="text-ink-muted">Fecha de emisión</dt>
                     <dd className="sm:col-span-2 text-ink tabular-nums">
-                      {matchedRecord.issueDate}
+                      <span>{matchedRecord.formattedIssueDate || matchedRecord.issueDate}</span>
+                      {matchedRecord.formattedIssueDate &&
+                        matchedRecord.formattedIssueDate !== matchedRecord.issueDate && (
+                          <span className="ml-2 font-mono text-xs text-ink-muted">
+                            ({matchedRecord.issueDate})
+                          </span>
+                        )}
                     </dd>
                   </div>
+                  {(matchedRecord.expiresAtISO ||
+                    matchedRecord.validitySummary ||
+                    matchedRecord.validityMode === 'indefinite') && (
+                    <div className="py-3 grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <dt className="text-ink-muted">Vigencia y vencimiento</dt>
+                      <dd className="sm:col-span-2 text-ink space-y-0.5">
+                        {matchedRecord.expiresAtISO ? (
+                          <div>
+                            <span>
+                              Vence el{' '}
+                              <strong>
+                                {matchedRecord.formattedExpirationDate ||
+                                  matchedRecord.expiresAtISO}
+                              </strong>
+                            </span>
+                            {matchedRecord.formattedExpirationDate &&
+                              matchedRecord.formattedExpirationDate !==
+                                matchedRecord.expiresAtISO && (
+                                <span className="ml-2 font-mono text-xs text-ink-muted">
+                                  ({matchedRecord.expiresAtISO})
+                                </span>
+                              )}
+                            {matchedRecord.validitySummary && (
+                              <span className="block text-xs text-ink-muted">
+                                Régimen de vigencia: {matchedRecord.validitySummary}
+                              </span>
+                            )}
+                          </div>
+                        ) : (
+                          <div>
+                            {matchedRecord.validitySummary || 'Vigencia indefinida (sin fecha de expiración)'}
+                          </div>
+                        )}
+                      </dd>
+                    </div>
+                  )}
                   <div className="py-3 grid grid-cols-1 sm:grid-cols-3 gap-2">
                     <dt className="text-ink-muted">Entidad o autoridad emisora</dt>
                     <dd className="sm:col-span-2 text-ink break-words">
@@ -367,15 +458,17 @@ export function VerificationSection({
                     <dd className="sm:col-span-2">
                       <span
                         className={`inline-flex items-center px-2.5 py-0.5 rounded-[3px] border text-xs font-semibold ${
-                          matchedRecord.status === 'active'
+                          matchedRecord.status === 'active' && !isMatchedExpiredByDate
                             ? 'bg-green-soft text-green border-green/30'
-                            : matchedRecord.status === 'superseded'
+                            : matchedRecord.status === 'superseded' || isMatchedExpiredByDate
                               ? 'bg-amber-50 text-amber-800 border-amber-300'
                               : 'bg-red-50 text-danger border-danger/30'
                         }`}
                       >
-                        {VERIFICATION_STATUS_LABELS[matchedRecord.status] ||
-                          matchedRecord.status}
+                        {matchedRecord.status === 'active' && isMatchedExpiredByDate
+                          ? 'Vencido por fecha de expiración'
+                          : VERIFICATION_STATUS_LABELS[matchedRecord.status] ||
+                            matchedRecord.status}
                       </span>
                     </dd>
                   </div>

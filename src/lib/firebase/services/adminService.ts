@@ -20,6 +20,13 @@ import {
   sanitizeText,
   stripUndefinedDeep,
 } from '../../validation/schemas';
+import {
+  computeUserDerivedStatusSnapshot,
+  computeValidUntilISO,
+  normalizeStatusCode,
+  resolveAssignmentEffectiveLifecycle,
+} from '../../statusRules';
+import type { AutomaticStatusExecutionResult } from './statusesService';
 import type {
   AccountCategory,
   AdminCategory,
@@ -58,6 +65,7 @@ import type {
   NewsArticleRecord,
   OfficialCommunicationRecord,
   PublicDirectoryEntry,
+  StatusAssignmentRecord,
   SystemAdminBootstrapRecord,
   TargetLocationEntry,
   UserAccountRecord,
@@ -683,7 +691,7 @@ export async function transitionApplicationStatus(input: {
     institutionalStatusLabel: string;
     isPubliclyListed: boolean;
   };
-}): Promise<void> {
+}): Promise<AutomaticStatusExecutionResult | undefined> {
   const obs = sanitizeText(input.observations, 2000);
   const nextHistory: ApplicationHistoryEntry[] = [
     ...input.application.statusHistory.slice(-23),
@@ -711,6 +719,32 @@ export async function transitionApplicationStatus(input: {
     );
   }
 
+  const mergeExecResults = (
+    results: Array<AutomaticStatusExecutionResult | undefined>,
+  ): AutomaticStatusExecutionResult => {
+    const merged: AutomaticStatusExecutionResult = {
+      grantedNames: [],
+      reversedNames: [],
+      flaggedNames: [],
+      keptActiveByOtherSourceNames: [],
+      skippedReasons: [],
+    };
+    const warnings: string[] = [];
+    for (const r of results) {
+      if (!r) continue;
+      merged.grantedNames.push(...r.grantedNames);
+      merged.reversedNames.push(...r.reversedNames);
+      merged.flaggedNames.push(...r.flaggedNames);
+      merged.keptActiveByOtherSourceNames.push(...r.keptActiveByOtherSourceNames);
+      merged.skippedReasons.push(...r.skippedReasons);
+      if (r.warning) warnings.push(r.warning);
+    }
+    if (warnings.length > 0) {
+      merged.warning = warnings.join(' ');
+    }
+    return merged;
+  };
+
   if (input.nextStatus === 'approved' && input.application.type === 'citizenship') {
     const approval = input.citizenshipApproval;
     if (!approval || !approval.registryNumber.trim() || !approval.verifiedFullName.trim()) {
@@ -722,24 +756,145 @@ export async function transitionApplicationStatus(input: {
     const citizenId = generateSafeId('cit');
     const logId = generateSafeId('log');
     const batch = writeBatch(db);
+    const nowISO = new Date().toISOString();
+    const todayISO = nowISO.slice(0, 10);
+    const requestedStatusId =
+      approval.institutionalStatusId &&
+      approval.institutionalStatusId !== 'citizen_active'
+        ? approval.institutionalStatusId.trim()
+        : '';
+
+    let syncedCitizenStatusId = '';
+    let syncedCitizenStatusLabel = 'Ciudadano Aprobado';
+    const preGrantedNames: string[] = [];
 
     if (targetCitizenAccountUid) {
       const userRef = doc(db, 'users', targetCitizenAccountUid);
-      const userSnap = await getDoc(userRef);
+      const [userSnap, allStatusesSnap, existingAsgSnap] = await Promise.all([
+        getDoc(userRef),
+        getDocs(collection(db, 'institutionalStatuses')),
+        getDocs(
+          query(
+            collection(db, 'institutionalStatusAssignments'),
+            where('uid', '==', targetCitizenAccountUid),
+          ),
+        ),
+      ]);
+
       if (!userSnap.exists()) {
         if (!isThirdParty) {
           throw new Error('No se encontró la cuenta del solicitante en /users.');
         }
       } else {
+        const targetUser = userSnap.data() as UserAccountRecord;
+        const allStatuses = allStatusesSnap.docs.map(
+          (d) => d.data() as InstitutionalStatusRecord,
+        );
+        const existingAssignments = existingAsgSnap.docs.map(
+          (d) => d.data() as StatusAssignmentRecord,
+        );
+        const nextAssignments = [...existingAssignments];
+
+        if (requestedStatusId) {
+          const selectedStatus = allStatuses.find(
+            (s) => s.statusId === requestedStatusId,
+          );
+          if (!selectedStatus) {
+            throw new Error(
+              'La condición institucional seleccionada para la ciudadanía no existe en el catálogo.',
+            );
+          }
+          if (!selectedStatus.isActive) {
+            throw new Error(
+              `La condición "${selectedStatus.name}" se encuentra inhabilitada en Estados Institucionales.`,
+            );
+          }
+          const alreadyActive = existingAssignments.some(
+            (asg) =>
+              asg.statusId === selectedStatus.statusId &&
+              resolveAssignmentEffectiveLifecycle(asg, todayISO) === 'active',
+          );
+          if (!alreadyActive) {
+            const assignmentId = generateSafeId('st_cit');
+            const operatorLabel = sanitizeText(
+              activeAdminAuditContext?.operatorName || input.reviewerEmail,
+              120,
+            );
+            const reason = `Condición vinculada a la aprobación oficial de ciudadanía (${approval.registryNumber}).`;
+            const asgPayload = {
+              assignmentId,
+              uid: targetCitizenAccountUid,
+              username: sanitizeText(targetUser.username, 40),
+              accountDisplayName: sanitizeText(approval.verifiedFullName, 120),
+              statusId: selectedStatus.statusId,
+              statusCode:
+                normalizeStatusCode(selectedStatus.code) || selectedStatus.code,
+              statusNameSnapshot: sanitizeText(selectedStatus.name, 120),
+              grantsSectionsSnapshot: Array.isArray(
+                selectedStatus.grantsInstitutionalSections,
+              )
+                ? selectedStatus.grantsInstitutionalSections
+                : [],
+              grantsCitizenTierSnapshot: false,
+              origin: 'automatic' as const,
+              status: 'active' as const,
+              grantedByUid: input.reviewerUid,
+              grantedByName: operatorLabel,
+              triggerEventType: 'citizenship_approved' as const,
+              triggerReferenceId: input.application.applicationId,
+              eventDedupeKey: `${targetCitizenAccountUid}:${selectedStatus.statusId}:citizenship_approved:${input.application.applicationId}`,
+              reason,
+              validFromISO: todayISO,
+              validUntilISO: computeValidUntilISO(
+                todayISO,
+                selectedStatus.validityMode,
+                selectedStatus.defaultValidityDays,
+              ),
+              history: [
+                {
+                  action: 'granted' as const,
+                  atISO: nowISO,
+                  byUid: input.reviewerUid,
+                  byName: operatorLabel,
+                  origin: 'automatic' as const,
+                  note: reason,
+                },
+              ],
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            };
+            batch.set(
+              doc(db, 'institutionalStatusAssignments', assignmentId),
+              asgPayload,
+            );
+            nextAssignments.push({
+              ...asgPayload,
+              createdAt: null,
+              updatedAt: null,
+            } as StatusAssignmentRecord);
+            preGrantedNames.push(selectedStatus.name);
+          }
+        }
+
+        const derived = computeUserDerivedStatusSnapshot(
+          { isCitizen: true },
+          allStatuses,
+          nextAssignments,
+          todayISO,
+        );
+        syncedCitizenStatusId = derived.institutionalStatusId;
+        syncedCitizenStatusLabel = derived.institutionalStatusLabel;
+
         batch.update(userRef, {
           displayName: sanitizeText(approval.verifiedFullName, 120),
           legalNameVerified: true,
           accountCategory: 'approved_citizen',
           isCitizen: true,
           citizenRecordId: citizenId,
-          institutionalStatusId: approval.institutionalStatusId || 'citizen_active',
-          institutionalStatusLabel:
-            approval.institutionalStatusLabel || 'Ciudadano Aprobado',
+          institutionalStatusId: derived.institutionalStatusId,
+          institutionalStatusIds: derived.institutionalStatusIds,
+          institutionalStatusLabel: derived.institutionalStatusLabel,
+          allowedDocTiers: derived.allowedDocTiers,
           updatedAt: serverTimestamp(),
         });
       }
@@ -758,8 +913,8 @@ export async function transitionApplicationStatus(input: {
       uid: input.application.applicantUid,
       registryNumber: sanitizeText(approval.registryNumber, 64),
       verifiedFullName: sanitizeText(approval.verifiedFullName, 120),
-      institutionalStatusId: approval.institutionalStatusId || 'citizen_active',
-      institutionalStatusLabel: approval.institutionalStatusLabel || 'Ciudadano Aprobado',
+      institutionalStatusId: syncedCitizenStatusId,
+      institutionalStatusLabel: syncedCitizenStatusLabel,
       affiliationCategory: approval.affiliationCategory,
       titlesOrRanks: [],
       isPubliclyListed: approval.isPubliclyListed,
@@ -792,24 +947,70 @@ export async function transitionApplicationStatus(input: {
 
     if (targetCitizenAccountUid) {
       const { triggerAutomaticStatusForEvent } = await import('./statusesService');
-      await triggerAutomaticStatusForEvent({
-        triggerEventType: 'citizenship_approved',
-        targetUid: targetCitizenAccountUid,
-        applicationId: input.application.applicationId,
-        applicationType: input.application.type,
-        actorUid: input.reviewerUid,
-        actorEmail: input.reviewerEmail,
-      }).catch(() => undefined);
-      await triggerAutomaticStatusForEvent({
-        triggerEventType: 'application_approved',
-        targetUid: targetCitizenAccountUid,
-        applicationId: input.application.applicationId,
-        applicationType: input.application.type,
-        actorUid: input.reviewerUid,
-        actorEmail: input.reviewerEmail,
-      }).catch(() => undefined);
+      let exec1: AutomaticStatusExecutionResult | undefined;
+      let exec2: AutomaticStatusExecutionResult | undefined;
+      try {
+        exec1 = await triggerAutomaticStatusForEvent({
+          triggerEventType: 'citizenship_approved',
+          targetUid: targetCitizenAccountUid,
+          applicationId: input.application.applicationId,
+          applicationType: input.application.type,
+          actorUid: input.reviewerUid,
+          actorEmail: input.reviewerEmail,
+          operatorName: activeAdminAuditContext?.operatorName,
+        });
+      } catch (err) {
+        exec1 = {
+          grantedNames: [],
+          reversedNames: [],
+          flaggedNames: [],
+          keptActiveByOtherSourceNames: [],
+          skippedReasons: [],
+          warning:
+            err instanceof Error
+              ? `Ciudadanía aprobada, pero falló la automatización citizenship_approved: ${err.message}`
+              : 'Ciudadanía aprobada, pero falló la automatización citizenship_approved.',
+        };
+      }
+      try {
+        exec2 = await triggerAutomaticStatusForEvent({
+          triggerEventType: 'application_approved',
+          targetUid: targetCitizenAccountUid,
+          applicationId: input.application.applicationId,
+          applicationType: input.application.type,
+          serviceId: input.application.serviceId || '',
+          actorUid: input.reviewerUid,
+          actorEmail: input.reviewerEmail,
+          operatorName: activeAdminAuditContext?.operatorName,
+        });
+      } catch (err) {
+        exec2 = {
+          grantedNames: [],
+          reversedNames: [],
+          flaggedNames: [],
+          keptActiveByOtherSourceNames: [],
+          skippedReasons: [],
+          warning:
+            err instanceof Error
+              ? `Ciudadanía aprobada, pero falló la automatización application_approved: ${err.message}`
+              : 'Ciudadanía aprobada, pero falló la automatización application_approved.',
+        };
+      }
+      return mergeExecResults([
+        preGrantedNames.length > 0
+          ? {
+              grantedNames: preGrantedNames,
+              reversedNames: [],
+              flaggedNames: [],
+              keptActiveByOtherSourceNames: [],
+              skippedReasons: [],
+            }
+          : undefined,
+        exec1,
+        exec2,
+      ]);
     }
-    return;
+    return undefined;
   }
 
   if (
@@ -861,17 +1062,32 @@ export async function transitionApplicationStatus(input: {
 
     if (targetCitizenAccountUid) {
       const { triggerAutomaticStatusForEvent } = await import('./statusesService');
-      await triggerAutomaticStatusForEvent({
-        triggerEventType: 'application_approved',
-        targetUid: targetCitizenAccountUid,
-        applicationId: input.application.applicationId,
-        applicationType: input.application.type,
-        serviceId: input.application.serviceId || '',
-        actorUid: input.reviewerUid,
-        actorEmail: input.reviewerEmail,
-      }).catch(() => undefined);
+      try {
+        return await triggerAutomaticStatusForEvent({
+          triggerEventType: 'application_approved',
+          targetUid: targetCitizenAccountUid,
+          applicationId: input.application.applicationId,
+          applicationType: input.application.type,
+          serviceId: input.application.serviceId || '',
+          actorUid: input.reviewerUid,
+          actorEmail: input.reviewerEmail,
+          operatorName: activeAdminAuditContext?.operatorName,
+        });
+      } catch (err) {
+        return {
+          grantedNames: [],
+          reversedNames: [],
+          flaggedNames: [],
+          keptActiveByOtherSourceNames: [],
+          skippedReasons: [],
+          warning:
+            err instanceof Error
+              ? `Solicitud aprobada, pero falló la evaluación de estados institucionales: ${err.message}`
+              : 'Solicitud aprobada, pero falló la evaluación de estados institucionales.',
+        };
+      }
     }
-    return;
+    return undefined;
   }
 
   try {
@@ -897,16 +1113,32 @@ export async function transitionApplicationStatus(input: {
 
   if (input.nextStatus === 'approved' && targetCitizenAccountUid) {
     const { triggerAutomaticStatusForEvent } = await import('./statusesService');
-    await triggerAutomaticStatusForEvent({
-      triggerEventType: 'application_approved',
-      targetUid: targetCitizenAccountUid,
-      applicationId: input.application.applicationId,
-      applicationType: input.application.type,
-      serviceId: input.application.serviceId || '',
-      actorUid: input.reviewerUid,
-      actorEmail: input.reviewerEmail,
-    }).catch(() => undefined);
+    try {
+      return await triggerAutomaticStatusForEvent({
+        triggerEventType: 'application_approved',
+        targetUid: targetCitizenAccountUid,
+        applicationId: input.application.applicationId,
+        applicationType: input.application.type,
+        serviceId: input.application.serviceId || '',
+        actorUid: input.reviewerUid,
+        actorEmail: input.reviewerEmail,
+        operatorName: activeAdminAuditContext?.operatorName,
+      });
+    } catch (err) {
+      return {
+        grantedNames: [],
+        reversedNames: [],
+        flaggedNames: [],
+        keptActiveByOtherSourceNames: [],
+        skippedReasons: [],
+        warning:
+          err instanceof Error
+            ? `Solicitud aprobada, pero falló la evaluación de estados institucionales: ${err.message}`
+            : 'Solicitud aprobada, pero falló la evaluación de estados institucionales.',
+      };
+    }
   }
+  return undefined;
 }
 
 export async function fetchAllDocuments(): Promise<DocumentRecord[]> {
@@ -1494,6 +1726,24 @@ export async function toggleDocumentRevocation(input: {
       OperationType.UPDATE,
       `documents/${input.docRecord.documentId}`,
     );
+  }
+
+  const targetUid = (
+    input.docRecord.deliveredToUid ||
+    input.docRecord.ownerUid ||
+    ''
+  ).trim();
+  if (input.nextStatus === 'revoked' && targetUid) {
+    const { triggerAutomaticStatusForEvent } = await import('./statusesService');
+    await triggerAutomaticStatusForEvent({
+      triggerEventType: 'document_annulled',
+      targetUid,
+      documentId: input.docRecord.documentId,
+      serviceId: input.docRecord.serviceId || '',
+      actorUid: input.actorUid,
+      actorEmail: input.actorEmail,
+      operatorName: actorName,
+    }).catch(() => undefined);
   }
 }
 

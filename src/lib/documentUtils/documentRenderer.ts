@@ -4,13 +4,26 @@ import type {
   PDFImage,
 } from 'pdf-lib';
 import { fetchAuthorizedMediaResponse } from '../firebase/storage';
+import {
+  createDefaultDocumentFolioConfig,
+  formatIsoDateWithConfig,
+  formatServerOrPreviewFolio,
+  formatValiditySummary,
+  resolveExpirationVariableDisplay,
+  serviceUsesDocumentNumber,
+  serviceUsesFolio,
+} from './documentFormats';
 import type {
+  DocumentDateConfig,
   DocumentFontFamily,
   DocumentFolioConfig,
+  DocumentIdentificationMode,
   DocumentTemplateConfig,
   DocumentTemplateElement,
   DocumentTemplatePage,
   DocumentTemplatePagePreset,
+  DocumentValidityConfig,
+  DynamicFormField,
   GraphicSignatureRecord,
   InstitutionalSealRecord,
   RenderedDocumentAssetSnapshot,
@@ -182,7 +195,13 @@ export const INSTITUTIONAL_TEMPLATE_VARIABLES: InstitutionalVariableDefinition[]
     token: '{{folio}}',
     label: 'Folio oficial',
     kind: 'text',
-    description: 'Identificador único del documento emitido.',
+    description: 'Folio consecutivo asignado al documento emitido.',
+  },
+  {
+    token: '{{numero_documento}}',
+    label: 'Número de documento',
+    kind: 'text',
+    description: 'Identificador alfanumérico configurado para el servicio documental.',
   },
   {
     token: '{{codigo_verificacion}}',
@@ -194,13 +213,25 @@ export const INSTITUTIONAL_TEMPLATE_VARIABLES: InstitutionalVariableDefinition[]
     token: '{{fecha_emision}}',
     label: 'Fecha de emisión',
     kind: 'text',
-    description: 'Fecha oficial registrada en el documento.',
+    description: 'Fecha oficial de emisión formateada según la configuración del servicio.',
+  },
+  {
+    token: '{{fecha_vencimiento}}',
+    label: 'Fecha de vencimiento',
+    kind: 'text',
+    description: 'Fecha calculada de expiración del documento o texto configurado si es indefinida.',
+  },
+  {
+    token: '{{vigencia}}',
+    label: 'Vigencia del documento',
+    kind: 'text',
+    description: 'Resumen legible de la vigencia del documento (ej. Indefinida, 6 meses, 2 años).',
   },
   {
     token: '{{destinatario}}',
     label: 'Nombre del destinatario',
     kind: 'text',
-    description: 'Titular o destinatario del documento emitido.',
+    description: 'Titular o destinatario del documento obtenido del contexto de emisión o solicitud.',
   },
   {
     token: '{{firma_autoridad_emisora}}',
@@ -228,23 +259,29 @@ export const INSTITUTIONAL_TEMPLATE_VARIABLES: InstitutionalVariableDefinition[]
   },
 ];
 
+export function getAvailableInstitutionalVariables(
+  identificationMode?: DocumentIdentificationMode,
+): InstitutionalVariableDefinition[] {
+  const usesFolio = serviceUsesFolio(identificationMode);
+  const usesDocNum = serviceUsesDocumentNumber(identificationMode);
+  return INSTITUTIONAL_TEMPLATE_VARIABLES.filter((v) => {
+    if (v.token === '{{folio}}' && !usesFolio) return false;
+    if (v.token === '{{numero_documento}}' && !usesDocNum) return false;
+    return true;
+  });
+}
+
 /**
  * Variables permitidas en documentos institucionales descargables.
- * Excluye explícitamente destinatario y campos de formulario o solicitud.
+ * Excluye explícitamente destinatario, número de documento y campos de formulario o solicitud.
  */
 export const DOWNLOADABLE_TEMPLATE_VARIABLES: InstitutionalVariableDefinition[] =
-  INSTITUTIONAL_TEMPLATE_VARIABLES.filter((v) => v.token !== '{{destinatario}}');
+  INSTITUTIONAL_TEMPLATE_VARIABLES.filter(
+    (v) => v.token !== '{{destinatario}}' && v.token !== '{{numero_documento}}',
+  );
 
 export function createDefaultFolioConfig(prefix = 'UNX-DOC'): DocumentFolioConfig {
-  return {
-    prefix: (prefix || 'UNX-DOC').trim().toUpperCase(),
-    pattern: '{PREFIX}-{YYYY}-{SEQ}',
-    nextConsecutive: 1,
-    padding: 4,
-    annualReset: true,
-    lastResetYear: new Date().getFullYear(),
-    allowManualOverride: false,
-  };
+  return createDefaultDocumentFolioConfig(prefix);
 }
 
 export function formatFolioFromConfig(
@@ -252,25 +289,7 @@ export function formatFolioFromConfig(
   sequenceNumber?: number,
   year?: number,
 ): string {
-  const cleanPrefix = (config?.prefix || 'UNX-DOC')
-    .trim()
-    .toUpperCase()
-    .replace(/[^a-zA-Z0-9_-]/g, '-');
-  const pattern = (config?.pattern || '{PREFIX}-{YYYY}-{SEQ}').trim();
-  const padding = Math.min(8, Math.max(2, Math.floor(Number(config?.padding || 4))));
-  const seqNum = Math.max(
-    1,
-    Math.floor(Number(sequenceNumber ?? config?.nextConsecutive ?? 1)),
-  );
-  const effectiveYear = Math.floor(Number(year || new Date().getFullYear()));
-  const paddedSeq = String(seqNum).padStart(padding, '0');
-  const raw = pattern
-    .replace(/\{PREFIX\}/gi, cleanPrefix)
-    .replace(/\{YYYY\}/gi, String(effectiveYear))
-    .replace(/\{YY\}/gi, String(effectiveYear).slice(-2))
-    .replace(/\{SEQ\}/gi, paddedSeq)
-    .replace(/\{NNN\}/gi, paddedSeq);
-  return raw.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 64);
+  return formatServerOrPreviewFolio(config, sequenceNumber, year);
 }
 
 export function createDefaultPageFromPreset(
@@ -773,30 +792,80 @@ export function buildResolvedVariableMap(input: {
   issuerAuthorityName: string;
   issuerAuthorityTitle: string;
   folio: string;
+  documentNumber?: string;
   verificationCode: string;
   issueDate: string;
+  expiresAtISO?: string;
+  validityConfig?: Partial<DocumentValidityConfig>;
+  dateConfig?: Partial<DocumentDateConfig>;
   recipientFullName?: string;
   formValues?: Record<string, string | boolean>;
+  formFields?: DynamicFormField[];
 }): Record<string, string> {
+  const formattedIssueDate = input.dateConfig
+    ? formatIsoDateWithConfig(input.issueDate, input.dateConfig)
+    : input.issueDate;
+  const formattedExpirationDate = resolveExpirationVariableDisplay(
+    input.expiresAtISO,
+    input.validityConfig,
+    input.dateConfig,
+  );
+  const formattedValidity = formatValiditySummary(
+    input.validityConfig,
+    input.expiresAtISO,
+    input.dateConfig,
+  );
+
   const map: Record<string, string> = {
-    '{{entidad_emisora}}': input.issuerEntityName || 'Ducanado Republicano Samaritano Soberano de Unifexia',
+    '{{entidad_emisora}}':
+      input.issuerEntityName || 'Ducanado Republicano Samaritano Soberano de Unifexia',
     '{{autoridad_emisora}}': input.issuerAuthorityName || 'Autoridad Institucional',
     '{{cargo_autoridad_emisora}}': input.issuerAuthorityTitle || 'Autoridad Competente',
-    '{{folio}}': input.folio,
+    '{{folio}}': input.folio || '',
+    '{{numero_documento}}': input.documentNumber || '',
     '{{codigo_verificacion}}': input.verificationCode,
-    '{{fecha_emision}}': input.issueDate,
+    '{{fecha_emision}}': formattedIssueDate,
+    '{{fecha_vencimiento}}': formattedExpirationDate,
+    '{{vigencia}}': formattedValidity,
   };
 
   if (input.recipientFullName !== undefined) {
     map['{{destinatario}}'] = input.recipientFullName || 'Titular del Documento';
   }
 
+  const dateFieldKeys = new Set<string>();
+  if (Array.isArray(input.formFields)) {
+    for (const field of input.formFields) {
+      if (field.type === 'date' && field.variableKey) {
+        const clean = field.variableKey.replace(/^\{\{|\}\}$/g, '').trim().toLowerCase();
+        if (clean) {
+          dateFieldKeys.add(clean);
+          if (!clean.startsWith('campo_')) {
+            dateFieldKeys.add(`campo_${clean}`);
+          }
+        }
+      }
+    }
+  }
+
   if (input.formValues) {
     for (const [key, val] of Object.entries(input.formValues)) {
       const normalized = key.replace(/^\{\{|\}\}$/g, '').trim();
-      const strVal = typeof val === 'boolean' ? (val ? 'Sí' : 'No') : String(val ?? '');
+      let strVal = typeof val === 'boolean' ? (val ? 'Sí' : 'No') : String(val ?? '');
+      if (
+        typeof val === 'string' &&
+        input.dateConfig &&
+        dateFieldKeys.has(normalized.toLowerCase()) &&
+        /^\d{4}-\d{2}-\d{2}/.test(strVal.trim())
+      ) {
+        strVal = formatIsoDateWithConfig(strVal, input.dateConfig);
+      }
       map[`{{${normalized}}}`] = strVal;
       map[normalized] = strVal;
+      if (!normalized.startsWith('campo_')) {
+        map[`{{campo_${normalized}}}`] = strVal;
+        map[`campo_${normalized}`] = strVal;
+      }
     }
   }
   return map;
@@ -879,10 +948,19 @@ export function buildImmutableRenderedSnapshot(input: {
 export async function generateQrDataUrlForDocument(
   folio: string,
   verificationCode: string,
+  documentNumber?: string,
 ): Promise<string> {
-  const verifyPath = `/verificar?folio=${encodeURIComponent(folio)}&codigo=${encodeURIComponent(
-    verificationCode,
-  )}`;
+  const params: string[] = [];
+  if (folio && folio.trim()) {
+    params.push(`folio=${encodeURIComponent(folio.trim())}`);
+  }
+  if (documentNumber && documentNumber.trim()) {
+    params.push(`numero=${encodeURIComponent(documentNumber.trim())}`);
+  }
+  if (verificationCode && verificationCode.trim()) {
+    params.push(`codigo=${encodeURIComponent(verificationCode.trim())}`);
+  }
+  const verifyPath = params.length > 0 ? `/verificar?${params.join('&')}` : '/verificar';
   const fullUrl =
     typeof window !== 'undefined' ? `${window.location.origin}${verifyPath}` : verifyPath;
   const { default: QRCode } = await import('qrcode');
@@ -1095,6 +1173,7 @@ function sanitizePdfDrawableText(raw: string): string {
 export async function buildRealPdfBytes(input: {
   snapshot: RenderedDocumentSnapshot;
   folio: string;
+  documentNumber?: string;
   verificationCode: string;
   title: string;
   isSampleWatermark?: boolean;
@@ -1105,11 +1184,17 @@ export async function buildRealPdfBytes(input: {
 
   const [{ PDFDocument, StandardFonts, degrees, rgb }, qrDataUrl] = await Promise.all([
     import('pdf-lib'),
-    generateQrDataUrlForDocument(input.folio, input.verificationCode).catch(() => ''),
+    generateQrDataUrlForDocument(
+      input.folio,
+      input.verificationCode,
+      input.documentNumber,
+    ).catch(() => ''),
   ]);
 
+  const primaryIdLabel =
+    [input.folio, input.documentNumber].filter(Boolean).join(' · ') || 'SIN-ID';
   const pdfDoc = await PDFDocument.create();
-  pdfDoc.setTitle(`${input.title} — ${input.folio}`);
+  pdfDoc.setTitle(`${input.title} — ${primaryIdLabel}`);
   pdfDoc.setAuthor(input.snapshot.issuerEntityName || 'Ducanado Republicano Samaritano Soberano de Unifexia');
   pdfDoc.setCreator('Portal Institucional Oficial de Unifexia');
 
@@ -1334,6 +1419,7 @@ function escapeHtml(raw: string): string {
 export async function buildPrintableSnapshotHtml(input: {
   snapshot: RenderedDocumentSnapshot;
   folio: string;
+  documentNumber?: string;
   verificationCode: string;
   title: string;
   isSampleWatermark?: boolean;
@@ -1343,8 +1429,15 @@ export async function buildPrintableSnapshotHtml(input: {
   const qrDataUrl = await generateQrDataUrlForDocument(
     input.folio,
     input.verificationCode,
+    input.documentNumber,
   ).catch(() => '');
   const assetMap = new Map(assets.map((a) => [a.resourceId, a]));
+  const primaryIdSummary = [
+    input.folio ? `Folio ${input.folio}` : '',
+    input.documentNumber ? `N.° ${input.documentNumber}` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
 
   const sheetsHtml = pages
     .map((pageSpec) => {
@@ -1433,7 +1526,7 @@ export async function buildPrintableSnapshotHtml(input: {
 <html lang="es">
 <head>
 <meta charset="utf-8" />
-<title>${escapeHtml(input.title)} — ${escapeHtml(input.folio)}</title>
+<title>${escapeHtml(input.title)} — ${escapeHtml(primaryIdSummary || input.verificationCode)}</title>
 <style>
   @page { margin: 0; }
   body { margin: 0; padding: 24px; background: #e2e8f0; font-family: system-ui, sans-serif; display: flex; flex-direction: column; align-items: center; gap: 20px; }
@@ -1451,9 +1544,9 @@ export async function buildPrintableSnapshotHtml(input: {
     <button onclick="window.print()" style="padding:10px 18px;background:#0c2340;color:#fff;border:none;border-radius:4px;cursor:pointer;font-size:13px;font-weight:600;">
       Imprimir / Guardar PDF
     </button>
-    <span style="font-size:12px;color:#334155;">${escapeHtml(input.title)} · Folio ${escapeHtml(
-      input.folio,
-    )}</span>
+    <span style="font-size:12px;color:#334155;">${escapeHtml(input.title)}${
+      primaryIdSummary ? ` · ${escapeHtml(primaryIdSummary)}` : ''
+    }</span>
   </div>
   ${sheetsHtml}
 </body>

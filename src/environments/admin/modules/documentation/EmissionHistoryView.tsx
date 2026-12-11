@@ -15,8 +15,20 @@ import {
   formatDocumentCategoryLabel,
 } from '../../../../lib/documentLabels';
 import {
+  computeDocumentExpirationDate,
+  formatDocumentNumberFromConfig,
+  getServerTodayIsoInTimezone,
+  isDocumentExpiredByDate,
+  normalizeDocumentValidityConfig,
+  normalizeIdentificationMode,
+  serviceUsesDocumentNumber,
+  serviceUsesFolio,
+  validateDocumentNumberString,
+} from '../../../../lib/documentUtils/documentFormats';
+import {
   allocateNextFolioFromServer,
   annulOrToggleIssuedDocumentStatus,
+  checkIdentifierAvailabilityFromServer,
   issueDocumentFromService,
 } from '../../../../lib/firebase/services/documentationService';
 import type {
@@ -58,6 +70,8 @@ export function EmissionHistoryView({
   const [annulReason, setAnnulReason] = useState('');
   const [reissueTarget, setReissueTarget] = useState<DocumentRecord | null>(null);
   const [reissueFolio, setReissueFolio] = useState('');
+  const [reissueDocumentNumber, setReissueDocumentNumber] = useState('');
+  const [reissueSpecificExpirationDate, setReissueSpecificExpirationDate] = useState('');
   const [reissueReason, setReissueReason] = useState('');
   const [annulOriginalOnReissue, setAnnulOriginalOnReissue] = useState(true);
   const [processing, setProcessing] = useState(false);
@@ -68,15 +82,16 @@ export function EmissionHistoryView({
     () => new Map(services.map((s) => [s.serviceId, s])),
     [services],
   );
+  const todayIso = useMemo(() => getServerTodayIsoInTimezone(), []);
 
   const filteredDocs = useMemo(() => {
     const q = search.trim().toLowerCase();
     return documents.filter((d) => {
       if (statusFilter !== 'all' && d.status !== statusFilter) return false;
       if (!q) return true;
-      return `${d.folio} ${d.verificationCode} ${d.title} ${d.recipientFullName || ''} ${
-        d.emitterEntityName || d.issuingAuthority
-      } ${d.serviceName || ''}`
+      return `${d.folio} ${d.documentNumber || ''} ${d.verificationCode} ${d.title} ${
+        d.recipientFullName || ''
+      } ${d.emitterEntityName || d.issuingAuthority} ${d.serviceName || ''}`
         .toLowerCase()
         .includes(q);
     });
@@ -90,7 +105,7 @@ export function EmissionHistoryView({
     setFeedbackMsg(null);
     try {
       const nextStatus = annulTarget.status === 'revoked' ? 'active' : 'revoked';
-      await annulOrToggleIssuedDocumentStatus({
+      const statusExec = await annulOrToggleIssuedDocumentStatus({
         document: annulTarget,
         nextStatus,
         reason: annulReason,
@@ -98,10 +113,31 @@ export function EmissionHistoryView({
         actorEmail,
         operatorName,
       });
+      const statusDetails = [
+        statusExec?.reversedNames?.length
+          ? `Condiciones retiradas: ${statusExec.reversedNames.join(', ')}.`
+          : '',
+        statusExec?.flaggedNames?.length
+          ? `Condiciones marcadas para revisión: ${statusExec.flaggedNames.join(', ')}.`
+          : '',
+        statusExec?.keptActiveByOtherSourceNames?.length
+          ? `Conservadas vigentes por otro documento/origen activo: ${statusExec.keptActiveByOtherSourceNames.join(', ')}.`
+          : '',
+        statusExec?.warning ? `Aviso: ${statusExec.warning}` : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+      const targetIdentLabel =
+        [
+          annulTarget.folio ? `Folio ${annulTarget.folio}` : '',
+          annulTarget.documentNumber ? `N° ${annulTarget.documentNumber}` : '',
+        ]
+          .filter(Boolean)
+          .join(' / ') || annulTarget.documentId;
       setFeedbackMsg(
-        `Folio ${annulTarget.folio} actualizado a ${
+        `${targetIdentLabel} actualizado a ${
           nextStatus === 'revoked' ? 'ANULADO / REVOCADO' : 'VIGENTE'
-        }.`,
+        }.${statusDetails ? ` ${statusDetails}` : ''}`,
       );
       setAnnulTarget(null);
       setAnnulReason('');
@@ -127,17 +163,74 @@ export function EmissionHistoryView({
       );
       return;
     }
+
+    const svcMode = normalizeIdentificationMode(svc.identificationMode);
+    const svcUsesFolio = serviceUsesFolio(svcMode);
+    const svcUsesDocNum = serviceUsesDocumentNumber(svcMode);
+    const svcValidity = normalizeDocumentValidityConfig(svc.validityConfig);
+
+    const isCustomFolio = svcUsesFolio && reissueFolio.trim().length > 0;
+    const isCustomDocNum = svcUsesDocNum && reissueDocumentNumber.trim().length > 0;
+
+    let cleanCustomDocNum = '';
+    if (isCustomDocNum) {
+      const checkDoc = validateDocumentNumberString(reissueDocumentNumber);
+      if (!checkDoc.valid) {
+        setErrorMsg(
+          checkDoc.reason || 'El número de documento personalizado no es válido.',
+        );
+        return;
+      }
+      cleanCustomDocNum = checkDoc.normalized;
+    }
+
+    if (svcValidity.mode === 'specific_date') {
+      const expCheck = computeDocumentExpirationDate({
+        startDateISO: getServerTodayIsoInTimezone(svcValidity.timezone),
+        config: svcValidity,
+        specificExpirationDateISO: reissueSpecificExpirationDate,
+      });
+      if (!expCheck.valid) {
+        setErrorMsg(
+          expCheck.reason ||
+            'Este servicio requiere indicar una fecha determinada de vencimiento válida.',
+        );
+        return;
+      }
+    }
+
     setProcessing(true);
     setErrorMsg(null);
     setFeedbackMsg(null);
     try {
-      let nextFolio = reissueFolio.trim();
-      let serverIssueDate = new Date().toISOString().slice(0, 10);
-      const isCustomFolio = nextFolio.length > 0;
-      if (!isCustomFolio) {
-        const allocated = await allocateNextFolioFromServer(svc.serviceId, true);
-        nextFolio = allocated.folio;
-        serverIssueDate = allocated.serverIssueDate;
+      if (isCustomFolio || isCustomDocNum) {
+        const avail = await checkIdentifierAvailabilityFromServer({
+          folio: isCustomFolio ? reissueFolio.trim() : undefined,
+          documentNumber: isCustomDocNum ? cleanCustomDocNum : undefined,
+        });
+        if (!avail.available) {
+          throw new Error(
+            avail.reason ||
+              'El identificador indicado manualmente ya se encuentra en uso.',
+          );
+        }
+      }
+
+      let nextFolio = isCustomFolio ? reissueFolio.trim() : '';
+      let nextDocNumber = isCustomDocNum ? cleanCustomDocNum : '';
+      let serverIssueDate = getServerTodayIsoInTimezone(svcValidity.timezone);
+
+      const needsAutoFolio = svcUsesFolio && !isCustomFolio;
+      const needsAutoDocNum = svcUsesDocNum && !isCustomDocNum;
+      if (needsAutoFolio || needsAutoDocNum) {
+        const allocated = await allocateNextFolioFromServer(
+          svc.serviceId,
+          true,
+          svcValidity.mode === 'specific_date' ? reissueSpecificExpirationDate : undefined,
+        );
+        if (needsAutoFolio) nextFolio = allocated.folio;
+        if (needsAutoDocNum) nextDocNumber = allocated.documentNumber;
+        if (allocated.serverIssueDate) serverIssueDate = allocated.serverIssueDate;
       }
 
       const safeTier =
@@ -149,17 +242,22 @@ export function EmissionHistoryView({
 
       const issued = await issueDocumentFromService({
         service: svc,
-        folio: nextFolio,
+        folio: svcUsesFolio ? nextFolio : '',
+        documentNumber: svcUsesDocNum ? nextDocNumber : '',
         recipientFullName: reissueTarget.recipientFullName || 'Titular del Documento',
         recipientUid: reissueTarget.ownerUid || undefined,
         recipientReference: reissueTarget.recipientReference,
         recipientContactEmail: reissueTarget.recipientContactEmail,
         issueDate: serverIssueDate,
+        specificExpirationDate:
+          svcValidity.mode === 'specific_date' ? reissueSpecificExpirationDate : undefined,
         accessTierOverride: safeTier,
         folioOverridden: isCustomFolio,
-        folioOverrideReason: isCustomFolio
-          ? reissueReason || 'Folio especificado en reexpedición administrativa'
-          : undefined,
+        documentNumberOverridden: isCustomDocNum,
+        folioOverrideReason:
+          isCustomFolio || isCustomDocNum
+            ? reissueReason || 'Identificador especificado en reexpedición administrativa'
+            : undefined,
         formValues: reissueTarget.formValues || {},
         signatures,
         seals,
@@ -172,11 +270,41 @@ export function EmissionHistoryView({
         actorEmail,
         operatorName,
       });
+      const exec = issued.statusExecution;
+      const execDetails = [
+        exec?.grantedNames?.length
+          ? `Condiciones otorgadas: ${exec.grantedNames.join(', ')}.`
+          : '',
+        exec?.reversedNames?.length
+          ? `Condiciones retiradas del original: ${exec.reversedNames.join(', ')}.`
+          : '',
+        exec?.keptActiveByOtherSourceNames?.length
+          ? `Conservadas vigentes por otra fuente activa: ${exec.keptActiveByOtherSourceNames.join(', ')}.`
+          : '',
+        exec?.skippedReasons?.length
+          ? `Omitidas: ${exec.skippedReasons.join(' | ')}.`
+          : '',
+        exec?.warning ? `Aviso: ${exec.warning}` : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+      const issuedIdent = [
+        issued.folio ? `folio ${issued.folio}` : '',
+        issued.documentNumber ? `número ${issued.documentNumber}` : '',
+      ]
+        .filter(Boolean)
+        .join(' y ');
+      const originIdent =
+        reissueTarget.folio || reissueTarget.documentNumber || reissueTarget.documentId;
       setFeedbackMsg(
-        `Documento reexpedido correctamente con nuevo folio ${issued.folio} (vinculado a ${reissueTarget.folio}).`,
+        `Documento reexpedido correctamente con nuevo ${issuedIdent} (vinculado a ${originIdent}).${
+          execDetails ? ` ${execDetails}` : ''
+        }`,
       );
       setReissueTarget(null);
       setReissueFolio('');
+      setReissueDocumentNumber('');
+      setReissueSpecificExpirationDate('');
       setReissueReason('');
       await onRefresh();
     } catch (err) {
@@ -197,7 +325,7 @@ export function EmissionHistoryView({
             type="text"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Buscar por folio, código de verificación, destinatario, autoridad o servicio..."
+            placeholder="Buscar por folio, número de documento, código, destinatario o servicio..."
             className="w-full min-h-[40px] pl-9 pr-3 py-2 text-sm border border-hairline rounded-sm bg-canvas"
           />
         </div>
@@ -243,58 +371,75 @@ export function EmissionHistoryView({
         </div>
       ) : (
         <div className="space-y-3">
-          {filteredDocs.map((d) => (
-            <div
-              key={d.documentId}
-              className="bg-surface border border-hairline rounded-sm p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
-            >
-              <div className="space-y-1.5 min-w-0">
-                <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-ink-muted">
-                  <span>{d.folio}</span>
-                  <span>·</span>
-                  <span>{d.verificationCode}</span>
-                  <span>·</span>
-                  <span
-                    className={
-                      d.status === 'active'
-                        ? 'text-emerald-800 font-semibold'
-                        : 'text-red-800 font-semibold'
-                    }
-                  >
-                    {DOCUMENT_STATUS_LABELS[d.status] || d.status}
-                  </span>
-                  {d.templateVersionUsed && (
-                    <span className="text-[11px] bg-canvas border border-hairline px-1.5 py-0.5 rounded-sm">
-                      Plantilla v{d.templateVersionUsed}
-                    </span>
-                  )}
-                  {d.folioOverridden && (
+          {filteredDocs.map((d) => {
+            const isExpired =
+              d.status === 'active' && isDocumentExpiredByDate(d.expiresAtISO, todayIso);
+            const identTokens = [
+              d.folio ? `Folio ${d.folio}` : '',
+              d.documentNumber ? `N° ${d.documentNumber}` : '',
+            ].filter(Boolean);
+
+            return (
+              <div
+                key={d.documentId}
+                className="bg-surface border border-hairline rounded-sm p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+              >
+                <div className="space-y-1.5 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-ink-muted">
+                    {identTokens.length > 0 && <span>{identTokens.join(' · ')}</span>}
+                    {identTokens.length > 0 && <span>·</span>}
+                    <span>{d.verificationCode}</span>
+                    <span>·</span>
                     <span
-                      title={d.folioOverrideReason || 'Folio o fecha sobrescrito manualmente'}
-                      className="text-[11px] font-sans font-semibold bg-amber-100 text-amber-900 border border-amber-300 px-1.5 py-0.5 rounded-sm"
+                      className={
+                        d.status === 'revoked'
+                          ? 'text-red-800 font-semibold'
+                          : isExpired
+                            ? 'text-amber-800 font-semibold'
+                            : 'text-emerald-800 font-semibold'
+                      }
                     >
-                      Sobrescritura manual
+                      {d.status === 'active' && isExpired
+                        ? 'Vencido por fecha'
+                        : DOCUMENT_STATUS_LABELS[d.status] || d.status}
                     </span>
-                  )}
-                </div>
-                <h4 className="font-serif text-lg text-navy-deep">{d.title}</h4>
-                <div className="text-xs text-ink-muted">
-                  {formatDocumentCategoryLabel(d.category)}
-                  {d.serviceName ? ` · Servicio: ${d.serviceName}` : ''}
-                  {` · Fecha: ${d.issueDate}`}
-                </div>
-                <div className="text-xs text-ink-secondary">
-                  Emisor: {d.emitterAuthorityName || d.issuingAuthority}
-                  {d.recipientFullName ? ` · Titular: ${d.recipientFullName}` : ''}
-                  {d.issuedByOperatorName
-                    ? ` · Emitido por: ${d.issuedByOperatorName}`
-                    : ''}
-                </div>
-                {d.folioOverridden && d.folioOverrideReason && (
-                  <div className="text-[11px] text-amber-900">
-                    Motivo override: {d.folioOverrideReason}
+                    {d.templateVersionUsed && (
+                      <span className="text-[11px] bg-canvas border border-hairline px-1.5 py-0.5 rounded-sm">
+                        Plantilla v{d.templateVersionUsed}
+                      </span>
+                    )}
+                    {d.folioOverridden && (
+                      <span
+                        title={d.folioOverrideReason || 'Identificador o fecha sobrescrito manualmente'}
+                        className="text-[11px] font-sans font-semibold bg-amber-100 text-amber-900 border border-amber-300 px-1.5 py-0.5 rounded-sm"
+                      >
+                        Sobrescritura manual
+                      </span>
+                    )}
                   </div>
-                )}
+                  <h4 className="font-serif text-lg text-navy-deep">{d.title}</h4>
+                  <div className="text-xs text-ink-muted">
+                    {formatDocumentCategoryLabel(d.category)}
+                    {d.serviceName ? ` · Servicio: ${d.serviceName}` : ''}
+                    {` · Emisión: ${d.formattedIssueDate || d.issueDate}`}
+                    {d.expiresAtISO
+                      ? ` · Vence: ${d.formattedExpirationDate || d.expiresAtISO}`
+                      : d.validitySummary
+                        ? ` · ${d.validitySummary}`
+                        : ''}
+                  </div>
+                  <div className="text-xs text-ink-secondary">
+                    Emisor: {d.emitterAuthorityName || d.issuingAuthority}
+                    {d.recipientFullName ? ` · Titular: ${d.recipientFullName}` : ''}
+                    {d.issuedByOperatorName
+                      ? ` · Emitido por: ${d.issuedByOperatorName}`
+                      : ''}
+                  </div>
+                  {d.folioOverridden && d.folioOverrideReason && (
+                    <div className="text-[11px] text-amber-900">
+                      Motivo override: {d.folioOverrideReason}
+                    </div>
+                  )}
                 {d.reissuedFromDocumentId && (
                   <div className="text-[11px] text-sovereign-blue">
                     Reexpedido desde registro previo ({d.reissuedFromDocumentId})
@@ -335,6 +480,8 @@ export function EmissionHistoryView({
                     onClick={() => {
                       setReissueTarget(d);
                       setReissueFolio('');
+                      setReissueDocumentNumber('');
+                      setReissueSpecificExpirationDate('');
                       setReissueReason('');
                     }}
                     className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border border-hairline bg-canvas text-navy-deep rounded-sm hover:bg-white cursor-pointer"
@@ -358,7 +505,8 @@ export function EmissionHistoryView({
                 )}
               </div>
             </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
@@ -373,7 +521,11 @@ export function EmissionHistoryView({
                   {viewingDoc.renderedSnapshot.capturedAtISO.slice(0, 10)}
                 </div>
                 <h3 className="font-serif text-xl text-navy-deep mt-0.5">
-                  {viewingDoc.title} — Folio {viewingDoc.folio}
+                  {viewingDoc.title}
+                  {viewingDoc.folio ? ` — Folio ${viewingDoc.folio}` : ''}
+                  {viewingDoc.documentNumber
+                    ? ` — N° ${viewingDoc.documentNumber}`
+                    : ''}
                 </h3>
               </div>
               <button
@@ -388,14 +540,19 @@ export function EmissionHistoryView({
             <DocumentSnapshotRenderer
               snapshot={viewingDoc.renderedSnapshot}
               folio={viewingDoc.folio}
+              documentNumber={viewingDoc.documentNumber}
               verificationCode={viewingDoc.verificationCode}
               title={viewingDoc.title}
+              expiresAtISO={viewingDoc.expiresAtISO}
+              validitySummary={viewingDoc.validitySummary}
+              formattedExpirationDate={viewingDoc.formattedExpirationDate}
               showActionToolbar
             />
 
             <div className="border-t border-hairline pt-3">
               <QrVerificationPreview
                 folio={viewingDoc.folio}
+                documentNumber={viewingDoc.documentNumber}
                 verificationCode={viewingDoc.verificationCode}
               />
             </div>
@@ -412,8 +569,8 @@ export function EmissionHistoryView({
           >
             <h3 className="font-serif text-lg text-navy-deep">
               {annulTarget.status === 'revoked'
-                ? `Reactivar vigencia del folio ${annulTarget.folio}`
-                : `Anular documento folio ${annulTarget.folio}`}
+                ? `Reactivar vigencia (${annulTarget.folio || annulTarget.documentNumber || annulTarget.documentId})`
+                : `Anular documento (${annulTarget.folio || annulTarget.documentNumber || annulTarget.documentId})`}
             </h3>
             <p className="text-xs text-ink-muted">
               El registro y su snapshot histórico permanecen conservados sin alteración. El
@@ -454,71 +611,127 @@ export function EmissionHistoryView({
       )}
 
       {/* Modal: Reexpedir documento */}
-      {reissueTarget && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
-          <form
-            onSubmit={handleConfirmReissue}
-            className="bg-surface border border-hairline rounded-sm w-full max-w-lg p-6 space-y-4"
-          >
-            <h3 className="font-serif text-lg text-navy-deep">
-              Reexpedir documento (origen {reissueTarget.folio})
-            </h3>
-            <p className="text-xs text-ink-muted">
-              Generará un nuevo folio oficial consecutivo vinculado al expediente actual
-              usando firmas y sellos vigentes en Centro de Firmas y Sellos.
-            </p>
-            <label className="text-xs space-y-1 block">
-              <span className="font-semibold text-navy-deep block">
-                Folio personalizado (opcional; si se omite asigna el siguiente consecutivo)
-              </span>
-              <input
-                type="text"
-                value={reissueFolio}
-                onChange={(e) => setReissueFolio(e.target.value)}
-                placeholder="Automático desde consecutivo del servicio"
-                className="w-full min-h-[40px] px-3 py-2 border border-hairline rounded-sm bg-canvas text-sm font-mono"
-              />
-            </label>
-            <label className="text-xs space-y-1 block">
-              <span className="font-semibold text-navy-deep block">
-                Motivo de la reexpedición *
-              </span>
-              <input
-                type="text"
-                required
-                value={reissueReason}
-                onChange={(e) => setReissueReason(e.target.value)}
-                placeholder="Ej. Actualización de firma / Reposición oficial"
-                className="w-full min-h-[40px] px-3 py-2 border border-hairline rounded-sm bg-canvas text-sm"
-              />
-            </label>
-            <label className="flex items-center gap-2 text-xs">
-              <input
-                type="checkbox"
-                checked={annulOriginalOnReissue}
-                onChange={(e) => setAnnulOriginalOnReissue(e.target.checked)}
-              />
-              <span>Anular automáticamente el folio original ({reissueTarget.folio})</span>
-            </label>
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setReissueTarget(null)}
-                className="min-h-[40px] px-4 py-2 text-xs font-semibold border border-hairline rounded-sm bg-canvas cursor-pointer"
-              >
-                Cancelar
-              </button>
-              <button
-                type="submit"
-                disabled={processing}
-                className="min-h-[40px] px-4 py-2 text-xs font-semibold bg-sovereign-blue text-white rounded-sm hover:bg-navy-deep cursor-pointer disabled:opacity-60"
-              >
-                {processing ? 'Reexpidiendo...' : 'Confirmar reexpedición'}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+      {reissueTarget && (() => {
+        const svc = reissueTarget.serviceId
+          ? serviceById.get(reissueTarget.serviceId)
+          : undefined;
+        const svcMode = normalizeIdentificationMode(svc?.identificationMode);
+        const svcUsesFolio = serviceUsesFolio(svcMode);
+        const svcUsesDocNum = serviceUsesDocumentNumber(svcMode);
+        const svcValidity = normalizeDocumentValidityConfig(svc?.validityConfig);
+        const originIdent =
+          [
+            reissueTarget.folio ? `Folio ${reissueTarget.folio}` : '',
+            reissueTarget.documentNumber ? `N° ${reissueTarget.documentNumber}` : '',
+          ]
+            .filter(Boolean)
+            .join(' · ') || reissueTarget.documentId;
+
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+            <form
+              onSubmit={handleConfirmReissue}
+              className="bg-surface border border-hairline rounded-sm w-full max-w-lg p-6 space-y-4"
+            >
+              <h3 className="font-serif text-lg text-navy-deep">
+                Reexpedir documento (origen: {originIdent})
+              </h3>
+              <p className="text-xs text-ink-muted">
+                Generará nuevos identificadores oficiales consecutivos vinculados al
+                expediente actual usando firmas y sellos vigentes en Centro de Firmas y
+                Sellos.
+              </p>
+
+              {svcUsesFolio && (
+                <label className="text-xs space-y-1 block">
+                  <span className="font-semibold text-navy-deep block">
+                    Folio personalizado (opcional; si se omite asigna el siguiente consecutivo)
+                  </span>
+                  <input
+                    type="text"
+                    value={reissueFolio}
+                    onChange={(e) => setReissueFolio(e.target.value)}
+                    placeholder="Automático desde consecutivo del servicio"
+                    className="w-full min-h-[40px] px-3 py-2 border border-hairline rounded-sm bg-canvas text-sm font-mono"
+                  />
+                </label>
+              )}
+
+              {svcUsesDocNum && (
+                <label className="text-xs space-y-1 block">
+                  <span className="font-semibold text-navy-deep block">
+                    Número de documento personalizado (opcional; si se omite asigna{' '}
+                    {formatDocumentNumberFromConfig(svc?.documentNumberConfig)})
+                  </span>
+                  <input
+                    type="text"
+                    value={reissueDocumentNumber}
+                    onChange={(e) => setReissueDocumentNumber(e.target.value)}
+                    placeholder="Automático según configuración del servicio"
+                    className="w-full min-h-[40px] px-3 py-2 border border-hairline rounded-sm bg-canvas text-sm font-mono"
+                  />
+                </label>
+              )}
+
+              {svcValidity.mode === 'specific_date' && (
+                <label className="text-xs space-y-1 block">
+                  <span className="font-semibold text-navy-deep block">
+                    Fecha determinada de vencimiento *
+                  </span>
+                  <input
+                    type="date"
+                    required
+                    min={getServerTodayIsoInTimezone(svcValidity.timezone)}
+                    value={reissueSpecificExpirationDate}
+                    onChange={(e) => setReissueSpecificExpirationDate(e.target.value)}
+                    className="w-full min-h-[40px] px-3 py-2 border border-hairline rounded-sm bg-canvas text-sm font-mono"
+                  />
+                </label>
+              )}
+
+              <label className="text-xs space-y-1 block">
+                <span className="font-semibold text-navy-deep block">
+                  Motivo de la reexpedición *
+                </span>
+                <input
+                  type="text"
+                  required
+                  value={reissueReason}
+                  onChange={(e) => setReissueReason(e.target.value)}
+                  placeholder="Ej. Actualización de firma / Reposición oficial"
+                  className="w-full min-h-[40px] px-3 py-2 border border-hairline rounded-sm bg-canvas text-sm"
+                />
+              </label>
+              <label className="flex items-center gap-2 text-xs">
+                <input
+                  type="checkbox"
+                  checked={annulOriginalOnReissue}
+                  onChange={(e) => setAnnulOriginalOnReissue(e.target.checked)}
+                />
+                <span>
+                  Anular automáticamente el documento original ({originIdent})
+                </span>
+              </label>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setReissueTarget(null)}
+                  className="min-h-[40px] px-4 py-2 text-xs font-semibold border border-hairline rounded-sm bg-canvas cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={processing}
+                  className="min-h-[40px] px-4 py-2 text-xs font-semibold bg-sovereign-blue text-white rounded-sm hover:bg-navy-deep cursor-pointer disabled:opacity-60"
+                >
+                  {processing ? 'Reexpidiendo...' : 'Confirmar reexpedición'}
+                </button>
+              </div>
+            </form>
+          </div>
+        );
+      })()}
     </div>
   );
 }

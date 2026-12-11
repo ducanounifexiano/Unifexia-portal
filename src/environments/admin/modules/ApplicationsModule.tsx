@@ -19,7 +19,22 @@ import {
   fetchAllDocumentServices,
   issueDocumentFromService,
 } from '../../../lib/firebase/services/documentationService';
-import { normalizeTemplatePages } from '../../../lib/documentUtils/documentRenderer';
+import {
+  formatFolioFromConfig,
+  normalizeTemplatePages,
+} from '../../../lib/documentUtils/documentRenderer';
+import {
+  computeDocumentExpirationDate,
+  formatDocumentNumberFromConfig,
+  formatValiditySummary,
+  getServerTodayIsoInTimezone,
+  normalizeDateConfig,
+  normalizeDocumentValidityConfig,
+  normalizeIdentificationMode,
+  serviceUsesDocumentNumber,
+  serviceUsesFolio,
+  validateDocumentNumberString,
+} from '../../../lib/documentUtils/documentFormats';
 import { normalizeServiceCategories } from '../../../lib/documentLabels';
 import type {
   AffiliationCategory,
@@ -80,7 +95,7 @@ export function ApplicationsModule() {
   const [verifiedFullName, setVerifiedFullName] = useState('');
   const [affiliationCategory, setAffiliationCategory] =
     useState<AffiliationCategory>('civil');
-  const [institutionalStatusId, setInstitutionalStatusId] = useState('citizen_active');
+  const [institutionalStatusId, setInstitutionalStatusId] = useState('');
   const [institutionalStatusLabel, setInstitutionalStatusLabel] =
     useState('Ciudadano Aprobado');
   const [isPubliclyListed, setIsPubliclyListed] = useState(false);
@@ -88,7 +103,10 @@ export function ApplicationsModule() {
   const [issueImmediately, setIssueImmediately] = useState(false);
   const [issueUseManualOverride, setIssueUseManualOverride] = useState(false);
   const [issueFolio, setIssueFolio] = useState('');
-  const [issueDate, setIssueDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [issueUseManualDocNumber, setIssueUseManualDocNumber] = useState(false);
+  const [issueDocumentNumber, setIssueDocumentNumber] = useState('');
+  const [issueSpecificExpirationDate, setIssueSpecificExpirationDate] = useState('');
+  const [issueDate, setIssueDate] = useState(() => getServerTodayIsoInTimezone());
   const [issueOverrideReason, setIssueOverrideReason] = useState('');
 
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -160,6 +178,8 @@ export function ApplicationsModule() {
     setVerifiedFullName(app.requestedLegalName || app.applicantName);
     setRegistryNumber(`UNX-${new Date().getFullYear()}-${app.applicationId.slice(-5).toUpperCase()}`);
     setAffiliationCategory('civil');
+    setInstitutionalStatusId('');
+    setInstitutionalStatusLabel('Ciudadano Aprobado');
     setIsPubliclyListed(false);
     setNextStatus(app.status === 'submitted' ? 'under_review' : 'approved');
 
@@ -168,8 +188,11 @@ export function ApplicationsModule() {
       : undefined;
     setIssueUseManualOverride(false);
     setIssueFolio('');
+    setIssueUseManualDocNumber(false);
+    setIssueDocumentNumber('');
+    setIssueSpecificExpirationDate('');
     setIssueOverrideReason('');
-    setIssueDate(new Date().toISOString().slice(0, 10));
+    setIssueDate(getServerTodayIsoInTimezone(svc?.validityConfig?.timezone));
     setIssueImmediately(
       Boolean(
         svc &&
@@ -205,6 +228,11 @@ export function ApplicationsModule() {
         });
         return;
       }
+      const svcMode = normalizeIdentificationMode(matchedDocService.identificationMode);
+      const svcUsesFolio = serviceUsesFolio(svcMode);
+      const svcUsesDocNum = serviceUsesDocumentNumber(svcMode);
+      const svcValidity = normalizeDocumentValidityConfig(matchedDocService.validityConfig);
+
       if (issueUseManualOverride) {
         if (!matchedDocService.folioConfig?.allowManualOverride) {
           setFeedback({
@@ -213,14 +241,64 @@ export function ApplicationsModule() {
           });
           return;
         }
-        if (issueFolio.trim().length < 3 || issueOverrideReason.trim().length < 4) {
+        if (svcUsesFolio && issueFolio.trim().length < 3) {
           setFeedback({
             type: 'err',
-            text: 'Indique un folio válido y el motivo de sobrescritura manual.',
+            text: 'Indique un folio manual válido (mínimo 3 caracteres).',
           });
           return;
         }
       }
+
+      if (svcUsesDocNum && issueUseManualDocNumber) {
+        if (!matchedDocService.documentNumberConfig?.allowManualOverride) {
+          setFeedback({
+            type: 'err',
+            text: 'Este servicio no autoriza capturar manualmente el número de documento.',
+          });
+          return;
+        }
+        const docCheck = validateDocumentNumberString(issueDocumentNumber);
+        if (!docCheck.valid) {
+          setFeedback({
+            type: 'err',
+            text: docCheck.reason || 'El número de documento manual no es válido.',
+          });
+          return;
+        }
+      }
+
+      if (
+        (issueUseManualOverride || (svcUsesDocNum && issueUseManualDocNumber)) &&
+        issueOverrideReason.trim().length < 4
+      ) {
+        setFeedback({
+          type: 'err',
+          text: 'Indique el motivo administrativo de la sobrescritura o captura manual.',
+        });
+        return;
+      }
+
+      if (svcValidity.mode === 'specific_date') {
+        const refStartDate = issueUseManualOverride
+          ? issueDate
+          : getServerTodayIsoInTimezone(svcValidity.timezone);
+        const expCheck = computeDocumentExpirationDate({
+          startDateISO: refStartDate,
+          config: svcValidity,
+          specificExpirationDateISO: issueSpecificExpirationDate,
+        });
+        if (!expCheck.valid) {
+          setFeedback({
+            type: 'err',
+            text:
+              expCheck.reason ||
+              'Indique una fecha determinada de vencimiento válida e igual o posterior a la fecha de emisión.',
+          });
+          return;
+        }
+      }
+
       const svcCategories = Array.from(
         new Set([matchedDocService.category, ...normalizeServiceCategories(matchedDocService)]),
       );
@@ -264,7 +342,7 @@ export function ApplicationsModule() {
     setIsSubmitting(true);
     setFeedback(null);
     try {
-      await transitionApplicationStatus({
+      const appStatusExec = await transitionApplicationStatus({
         application: selected,
         nextStatus,
         observations,
@@ -284,30 +362,62 @@ export function ApplicationsModule() {
       });
 
       let issuedFolioMsg = '';
+      let docStatusExec = null as Awaited<
+        ReturnType<typeof issueDocumentFromService>
+      >['statusExecution'] | null;
       if (
         nextStatus === 'approved' &&
         issueImmediately &&
         matchedDocService &&
         !selected.linkedDocumentId
       ) {
-        let finalFolio = issueFolio.trim();
-        let finalDate = issueDate;
-        if (!issueUseManualOverride || !finalFolio) {
+        const svcMode = normalizeIdentificationMode(matchedDocService.identificationMode);
+        const svcUsesFolio = serviceUsesFolio(svcMode);
+        const svcUsesDocNum = serviceUsesDocumentNumber(svcMode);
+        const svcValidity = normalizeDocumentValidityConfig(matchedDocService.validityConfig);
+
+        const manualDocCheck =
+          svcUsesDocNum && issueUseManualDocNumber
+            ? validateDocumentNumberString(issueDocumentNumber)
+            : null;
+
+        let finalFolio = svcUsesFolio && issueUseManualOverride ? issueFolio.trim() : '';
+        let finalDocNum = manualDocCheck?.valid ? manualDocCheck.normalized : '';
+        let finalDate = issueUseManualOverride
+          ? issueDate
+          : getServerTodayIsoInTimezone(svcValidity.timezone);
+
+        const needsAutoFolio = svcUsesFolio && !issueUseManualOverride;
+        const needsAutoDocNum = svcUsesDocNum && !issueUseManualDocNumber;
+        if (needsAutoFolio || needsAutoDocNum) {
           const allocated = await allocateNextFolioFromServer(
             matchedDocService.serviceId,
+            false,
+            svcValidity.mode === 'specific_date' ? issueSpecificExpirationDate : undefined,
           );
-          finalFolio = allocated.folio;
-          finalDate = allocated.serverIssueDate;
+          if (needsAutoFolio) finalFolio = allocated.folio;
+          if (needsAutoDocNum) finalDocNum = allocated.documentNumber;
+          if (!issueUseManualOverride && allocated.serverIssueDate) {
+            finalDate = allocated.serverIssueDate;
+          }
         }
+
         const issued = await issueDocumentFromService({
           service: matchedDocService,
-          folio: finalFolio,
+          folio: svcUsesFolio ? finalFolio : '',
+          documentNumber: svcUsesDocNum ? finalDocNum : '',
           recipientFullName: selected.beneficiaryFullName || selected.applicantName,
           recipientUid: selected.beneficiaryTargetUid || selected.applicantUid,
           recipientReference: selected.beneficiaryReference || '',
           issueDate: finalDate,
+          specificExpirationDate:
+            svcValidity.mode === 'specific_date' ? issueSpecificExpirationDate : undefined,
           folioOverridden: issueUseManualOverride,
-          folioOverrideReason: issueUseManualOverride ? issueOverrideReason.trim() : '',
+          documentNumberOverridden: svcUsesDocNum && issueUseManualDocNumber,
+          folioOverrideReason:
+            issueUseManualOverride || (svcUsesDocNum && issueUseManualDocNumber)
+              ? issueOverrideReason.trim()
+              : '',
           formValues: selected.formResponses || {},
           signatures,
           seals,
@@ -317,13 +427,45 @@ export function ApplicationsModule() {
           actorEmail: user.email,
           operatorName: adminRecord?.operatorName || adminRecord?.displayName || user.email,
         });
-        issuedFolioMsg = ` Documento emitido automáticamente con folio ${issued.folio}.`;
+        docStatusExec = issued.statusExecution || null;
+        const identParts = [
+          issued.folio ? `folio ${issued.folio}` : '',
+          issued.documentNumber ? `número ${issued.documentNumber}` : '',
+        ]
+          .filter(Boolean)
+          .join(' y ');
+        issuedFolioMsg = ` Documento emitido automáticamente con ${identParts || issued.documentId}.`;
       }
+
+      const grantedAll = Array.from(
+        new Set([
+          ...(appStatusExec?.grantedNames || []),
+          ...(docStatusExec?.grantedNames || []),
+        ]),
+      );
+      const warningsAll = [appStatusExec?.warning, docStatusExec?.warning].filter(
+        Boolean,
+      );
+      const skippedAll = [
+        ...(appStatusExec?.skippedReasons || []),
+        ...(docStatusExec?.skippedReasons || []),
+      ];
+      const statusSuffix = [
+        grantedAll.length > 0
+          ? ` Condiciones concedidas: ${grantedAll.join(', ')}.`
+          : '',
+        skippedAll.length > 0
+          ? ` Condiciones omitidas: ${skippedAll.join(' | ')}.`
+          : '',
+        warningsAll.length > 0 ? ` Aviso: ${warningsAll.join(' ')}` : '',
+      ]
+        .filter(Boolean)
+        .join('');
 
       setConfirmOpen(false);
       setFeedback({
         type: 'ok',
-        text: `Solicitud ${selected.applicationId} actualizada a estado "${STATUS_LABELS[nextStatus]}".${issuedFolioMsg}`,
+        text: `Solicitud ${selected.applicationId} actualizada a estado "${STATUS_LABELS[nextStatus]}".${issuedFolioMsg}${statusSuffix}`,
       });
       await loadData();
     } catch (err) {
@@ -690,7 +832,9 @@ export function ApplicationsModule() {
                             }}
                             className="w-full border border-hairline bg-surface px-3 py-2 text-sm"
                           >
-                            <option value="citizen_active">Ciudadano Aprobado (base)</option>
+                            <option value="">
+                              Ciudadano Aprobado base (sin condición adicional en Mi Espacio)
+                            </option>
                             {statuses
                               .filter((s) => s.isActive)
                               .map((st) => (
@@ -732,69 +876,184 @@ export function ApplicationsModule() {
                             Su cuenta requiere el permiso granular «Aprobar solicitudes y emitir documentos».
                           </p>
                         )}
-                        {issueImmediately && canApproveAndIssue && (
-                          <div className="space-y-3 pt-1">
-                            {!issueUseManualOverride ? (
-                              <div className="border border-hairline bg-surface p-3 text-xs text-ink-muted">
-                                El sistema asignará automáticamente el siguiente folio consecutivo atómico del servicio (<strong className="font-mono text-navy-deep">{matchedDocService.folioConfig?.prefix || matchedDocService.emissionConfig?.folioPrefix || 'UNX-DOC'}</strong>) y la fecha oficial del servidor.
-                              </div>
-                            ) : (
-                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        {issueImmediately && canApproveAndIssue && (() => {
+                          const svcMode = normalizeIdentificationMode(
+                            matchedDocService.identificationMode,
+                          );
+                          const svcUsesFolio = serviceUsesFolio(svcMode);
+                          const svcUsesDocNum = serviceUsesDocumentNumber(svcMode);
+                          const svcValidity = normalizeDocumentValidityConfig(
+                            matchedDocService.validityConfig,
+                          );
+                          const svcDateCfg = normalizeDateConfig(matchedDocService.dateConfig);
+                          const predictedFolio = svcUsesFolio
+                            ? formatFolioFromConfig(
+                                matchedDocService.folioConfig || {
+                                  prefix:
+                                    matchedDocService.emissionConfig?.folioPrefix ||
+                                    matchedDocService.code ||
+                                    'UNX-DOC',
+                                },
+                              )
+                            : '';
+                          const predictedDocNum = svcUsesDocNum
+                            ? formatDocumentNumberFromConfig(
+                                matchedDocService.documentNumberConfig,
+                              )
+                            : '';
+
+                          return (
+                            <div className="space-y-3 pt-1">
+                              <div className="border border-hairline bg-surface p-3 text-xs text-ink-muted space-y-1">
                                 <div>
-                                  <label className="block text-xs text-ink-muted mb-1">
-                                    Folio oficial manual *
-                                  </label>
-                                  <input
-                                    type="text"
-                                    value={issueFolio}
-                                    onChange={(e) => setIssueFolio(e.target.value)}
-                                    className="w-full border border-hairline bg-surface px-3 py-2 text-sm font-mono"
-                                  />
+                                  Asignación automática al emitir:
+                                  {svcUsesFolio && (
+                                    <span className="ml-1.5 font-mono text-navy-deep font-semibold">
+                                      Folio {predictedFolio}
+                                    </span>
+                                  )}
+                                  {svcUsesDocNum && (
+                                    <span className="ml-1.5 font-mono text-sovereign-blue font-semibold">
+                                      N° {predictedDocNum}
+                                    </span>
+                                  )}
                                 </div>
                                 <div>
-                                  <label className="block text-xs text-ink-muted mb-1">
-                                    Fecha oficial manual *
+                                  Vigencia configurada:{' '}
+                                  <strong className="text-navy-deep">
+                                    {formatValiditySummary(
+                                      svcValidity,
+                                      issueSpecificExpirationDate,
+                                      svcDateCfg,
+                                    )}
+                                  </strong>
+                                </div>
+                              </div>
+
+                              {svcValidity.mode === 'specific_date' && (
+                                <div>
+                                  <label className="block text-xs font-semibold text-navy-deep mb-1">
+                                    Fecha determinada de vencimiento del documento *
                                   </label>
                                   <input
                                     type="date"
-                                    value={issueDate}
-                                    onChange={(e) => setIssueDate(e.target.value)}
-                                    className="w-full border border-hairline bg-surface px-3 py-2 text-sm"
+                                    required
+                                    min={
+                                      issueUseManualOverride
+                                        ? issueDate
+                                        : getServerTodayIsoInTimezone(svcValidity.timezone)
+                                    }
+                                    value={issueSpecificExpirationDate}
+                                    onChange={(e) =>
+                                      setIssueSpecificExpirationDate(e.target.value)
+                                    }
+                                    className="w-full sm:w-64 border border-hairline bg-surface px-3 py-2 text-sm font-mono"
                                   />
                                 </div>
-                                <div className="sm:col-span-2">
-                                  <label className="block text-xs text-ink-muted mb-1">
-                                    Motivo de sobrescritura (auditoría) *
+                              )}
+
+                              {(issueUseManualOverride || (svcUsesDocNum && issueUseManualDocNumber)) && (
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                  {issueUseManualOverride && svcUsesFolio && (
+                                    <div>
+                                      <label className="block text-xs text-ink-muted mb-1">
+                                        Folio oficial manual *
+                                      </label>
+                                      <input
+                                        type="text"
+                                        value={issueFolio}
+                                        onChange={(e) => setIssueFolio(e.target.value)}
+                                        placeholder={predictedFolio}
+                                        className="w-full border border-hairline bg-surface px-3 py-2 text-sm font-mono"
+                                      />
+                                    </div>
+                                  )}
+                                  {svcUsesDocNum && issueUseManualDocNumber && (
+                                    <div>
+                                      <label className="block text-xs text-ink-muted mb-1">
+                                        Número de documento manual *
+                                      </label>
+                                      <input
+                                        type="text"
+                                        value={issueDocumentNumber}
+                                        onChange={(e) =>
+                                          setIssueDocumentNumber(e.target.value)
+                                        }
+                                        placeholder={predictedDocNum}
+                                        className="w-full border border-hairline bg-surface px-3 py-2 text-sm font-mono"
+                                      />
+                                    </div>
+                                  )}
+                                  {issueUseManualOverride && (
+                                    <div>
+                                      <label className="block text-xs text-ink-muted mb-1">
+                                        Fecha oficial manual *
+                                      </label>
+                                      <input
+                                        type="date"
+                                        value={issueDate}
+                                        onChange={(e) => setIssueDate(e.target.value)}
+                                        className="w-full border border-hairline bg-surface px-3 py-2 text-sm"
+                                      />
+                                    </div>
+                                  )}
+                                  <div className="sm:col-span-2">
+                                    <label className="block text-xs text-ink-muted mb-1">
+                                      Motivo de captura/sobrescritura manual (auditoría) *
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={issueOverrideReason}
+                                      onChange={(e) => setIssueOverrideReason(e.target.value)}
+                                      placeholder="Indique el motivo administrativo..."
+                                      className="w-full border border-hairline bg-surface px-3 py-2 text-sm"
+                                    />
+                                  </div>
+                                </div>
+                              )}
+
+                              <div className="flex flex-wrap gap-4">
+                                {matchedDocService.folioConfig?.allowManualOverride && (
+                                  <label className="inline-flex items-center gap-2 text-xs text-navy-deep">
+                                    <input
+                                      type="checkbox"
+                                      checked={issueUseManualOverride}
+                                      onChange={(e) =>
+                                        setIssueUseManualOverride(e.target.checked)
+                                      }
+                                    />
+                                    <span>
+                                      {svcUsesFolio
+                                        ? 'Sobrescribir manualmente folio / fecha (autorizado)'
+                                        : 'Sobrescribir manualmente fecha oficial (autorizado)'}
+                                    </span>
                                   </label>
-                                  <input
-                                    type="text"
-                                    value={issueOverrideReason}
-                                    onChange={(e) => setIssueOverrideReason(e.target.value)}
-                                    placeholder="Indique el motivo administrativo..."
-                                    className="w-full border border-hairline bg-surface px-3 py-2 text-sm"
-                                  />
-                                </div>
+                                )}
+
+                                {svcUsesDocNum &&
+                                  matchedDocService.documentNumberConfig
+                                    ?.allowManualOverride && (
+                                    <label className="inline-flex items-center gap-2 text-xs text-navy-deep">
+                                      <input
+                                        type="checkbox"
+                                        checked={issueUseManualDocNumber}
+                                        onChange={(e) =>
+                                          setIssueUseManualDocNumber(e.target.checked)
+                                        }
+                                      />
+                                      <span>
+                                        Capturar número de documento manualmente (autorizado)
+                                      </span>
+                                    </label>
+                                  )}
                               </div>
-                            )}
 
-                            {matchedDocService.folioConfig?.allowManualOverride && (
-                              <label className="inline-flex items-center gap-2 text-xs text-navy-deep">
-                                <input
-                                  type="checkbox"
-                                  checked={issueUseManualOverride}
-                                  onChange={(e) =>
-                                    setIssueUseManualOverride(e.target.checked)
-                                  }
-                                />
-                                <span>Sobrescribir manualmente folio / fecha (autorizado)</span>
-                              </label>
-                            )}
-
-                            <p className="text-[11px] text-ink-muted">
-                              Se generará una instantánea inmutable con la firma ({matchedDocService.issuerAuthorityName || 'según plantilla'}) y sello activos en este instante, vinculada al expediente y entregada al destinatario.
-                            </p>
-                          </div>
-                        )}
+                              <p className="text-[11px] text-ink-muted">
+                                Se generará una instantánea inmutable con la firma ({matchedDocService.issuerAuthorityName || 'según plantilla'}) y sello activos en este instante, vinculada al expediente y entregada al destinatario.
+                              </p>
+                            </div>
+                          );
+                        })()}
                       </div>
                     )}
 

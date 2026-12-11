@@ -661,6 +661,8 @@ async function listAdminsViaRest(rawBearerToken) {
 async function runAtomicCounterIncrement(input) {
   const targetCollection = input.collectionName || "documentCounters";
   const idField = input.idFieldName || "serviceId";
+  const effectiveResetPolicy = input.resetPolicy === "never" || input.resetPolicy === "annual" || input.resetPolicy === "monthly" ? input.resetPolicy : input.annualReset ? "annual" : "never";
+  const effectivePeriodKey = typeof input.periodKey === "string" && input.periodKey.trim() ? input.periodKey.trim().slice(0, 24) : effectiveResetPolicy === "annual" ? String(input.currentYear) : effectiveResetPolicy === "monthly" ? `${input.currentYear}-${String((/* @__PURE__ */ new Date()).getMonth() + 1).padStart(2, "0")}` : "all";
   const baseUrl = buildFirestoreDatabaseBaseUrl();
   const docUrl = buildFirestoreDocUrl(targetCollection, input.serviceId);
   const resourceName = buildFirestoreDocResourceName(targetCollection, input.serviceId);
@@ -702,7 +704,10 @@ async function runAtomicCounterIncrement(input) {
         const decoded = decodeFirestoreDocument(snapJson);
         const storedCounter = Number(decoded.counter || 0);
         const storedYear = Number(decoded.year || 0);
-        if (input.annualReset && storedYear && storedYear !== input.currentYear) {
+        const storedPeriodKey = typeof decoded.periodKey === "string" && decoded.periodKey.trim() ? decoded.periodKey.trim() : storedYear ? String(storedYear) : "";
+        const shouldResetAnnual = effectiveResetPolicy === "annual" && (storedPeriodKey && storedPeriodKey !== effectivePeriodKey || storedYear > 0 && storedYear !== input.currentYear);
+        const shouldResetMonthly = effectiveResetPolicy === "monthly" && storedCounter > 0 && storedPeriodKey !== effectivePeriodKey;
+        if (shouldResetAnnual || shouldResetMonthly) {
           nextSeq = 1;
         } else {
           nextSeq = Math.max(storedCounter + 1, Math.floor(input.initialNextConsecutive || 1));
@@ -713,14 +718,19 @@ async function runAtomicCounterIncrement(input) {
           error: `No se pudo leer el contador de folios (HTTP ${readRes.status}).`
         };
       }
-      const fields = encodeFirestoreFields({
+      const counterPayload = {
         [idField]: input.serviceId,
         prefix: input.prefix.slice(0, 48),
         counter: nextSeq,
         year: input.currentYear,
         updatedByUid: input.updatedByUid,
         updatedAtISO: (/* @__PURE__ */ new Date()).toISOString()
-      });
+      };
+      if (targetCollection !== "institutionalDocCounters") {
+        counterPayload.periodKey = effectivePeriodKey;
+        counterPayload.resetPolicy = effectiveResetPolicy;
+      }
+      const fields = encodeFirestoreFields(counterPayload);
       const commitRes = await fetch(`${baseUrl}/documents:commit`, {
         method: "POST",
         headers: {
@@ -1138,6 +1148,685 @@ function matchesAutomaticStatusRule(status, event) {
   }
   return false;
 }
+var VALID_ADMIN_CATEGORIES_FOR_EFFECTS = /* @__PURE__ */ new Set([
+  "master_admin",
+  "technical_admin",
+  "governmental_admin",
+  "honorific_admin"
+]);
+function createDefaultServiceInstitutionalEffects() {
+  return {
+    mode: "none",
+    grantStatusIds: [],
+    triggerEvent: "document_issued",
+    requiresPriorApproval: false,
+    reversalPolicy: "status_default",
+    allowOnReissue: true,
+    allowedGrantApproverCategories: [],
+    allowedGrantApproverAdminUids: [],
+    notes: ""
+  };
+}
+function normalizeServiceInstitutionalEffects(raw) {
+  const defaults = createDefaultServiceInstitutionalEffects();
+  if (!raw || typeof raw !== "object") {
+    return defaults;
+  }
+  const mode = raw.mode === "grant_statuses" ? "grant_statuses" : "none";
+  const grantStatusIds = Array.isArray(raw.grantStatusIds) ? Array.from(
+    new Set(
+      raw.grantStatusIds.filter((x) => typeof x === "string" && x.trim().length > 0).map((x) => x.trim())
+    )
+  ).slice(0, 10) : [];
+  const triggerEvent = raw.triggerEvent === "application_approved" || raw.triggerEvent === "either" ? raw.triggerEvent : "document_issued";
+  const reversalPolicy = raw.reversalPolicy === "keep_history_and_revoke" || raw.reversalPolicy === "flag_review" || raw.reversalPolicy === "keep_active" ? raw.reversalPolicy : "status_default";
+  const allowedGrantApproverCategories = Array.isArray(
+    raw.allowedGrantApproverCategories
+  ) ? Array.from(
+    new Set(
+      raw.allowedGrantApproverCategories.filter(
+        (c) => typeof c === "string" && VALID_ADMIN_CATEGORIES_FOR_EFFECTS.has(c)
+      )
+    )
+  ).slice(0, 5) : [];
+  const allowedGrantApproverAdminUids = Array.isArray(raw.allowedGrantApproverAdminUids) ? Array.from(
+    new Set(
+      raw.allowedGrantApproverAdminUids.filter((x) => typeof x === "string" && x.trim().length > 0).map((x) => x.trim())
+    )
+  ).slice(0, 30) : [];
+  return {
+    mode: grantStatusIds.length === 0 ? "none" : mode,
+    grantStatusIds: mode === "none" ? [] : grantStatusIds,
+    triggerEvent,
+    requiresPriorApproval: Boolean(raw.requiresPriorApproval),
+    reversalPolicy,
+    allowOnReissue: raw.allowOnReissue !== false,
+    allowedGrantApproverCategories,
+    allowedGrantApproverAdminUids,
+    notes: typeof raw.notes === "string" ? raw.notes.trim().slice(0, 500) : ""
+  };
+}
+function serviceEffectMatchesTriggerEvent(service, eventType) {
+  const cfg = service?.institutionalEffects;
+  if (!cfg || cfg.mode !== "grant_statuses") return [];
+  if (!Array.isArray(cfg.grantStatusIds) || cfg.grantStatusIds.length === 0) return [];
+  if (eventType === "citizenship_approved") return [];
+  if (cfg.triggerEvent === "either") {
+    return eventType === "document_issued" || eventType === "application_approved" ? cfg.grantStatusIds : [];
+  }
+  return cfg.triggerEvent === eventType ? cfg.grantStatusIds : [];
+}
+function resolveEffectiveReversalPolicy(serviceEffects, statusDef) {
+  if (serviceEffects?.reversalPolicy && serviceEffects.reversalPolicy !== "status_default") {
+    return serviceEffects.reversalPolicy;
+  }
+  return statusDef?.automaticRule?.onEventReversed || "keep_history_and_revoke";
+}
+
+// src/lib/documentUtils/documentFormats.ts
+var DEFAULT_INSTITUTIONAL_TIMEZONE = "America/Mexico_City";
+var DOCUMENT_DATE_PRESETS = [
+  {
+    preset: "iso",
+    label: "Est\xE1ndar ISO",
+    pattern: "YYYY-MM-DD",
+    example: "2000-12-03"
+  },
+  {
+    preset: "mdy_slash",
+    label: "Mes/D\xEDa/A\xF1o",
+    pattern: "MM/DD/YYYY",
+    example: "12/03/2000"
+  },
+  {
+    preset: "dmy_slash",
+    label: "D\xEDa/Mes/A\xF1o",
+    pattern: "DD/MM/YYYY",
+    example: "03/12/2000"
+  },
+  {
+    preset: "spanish_long",
+    label: "Extenso en espa\xF1ol",
+    pattern: "D [de] MMMM [de] YYYY",
+    example: "3 de diciembre de 2000"
+  },
+  {
+    preset: "spanish_long_year",
+    label: "Extenso ceremonial",
+    pattern: "D [de] MMMM [del a\xF1o] YYYY",
+    example: "3 de diciembre del a\xF1o 2000"
+  },
+  {
+    preset: "custom",
+    label: "Personalizado",
+    pattern: "D [de] MMMM [de] YYYY",
+    example: "Editable manualmente"
+  }
+];
+var SPANISH_MONTHS_LONG = [
+  "enero",
+  "febrero",
+  "marzo",
+  "abril",
+  "mayo",
+  "junio",
+  "julio",
+  "agosto",
+  "septiembre",
+  "octubre",
+  "noviembre",
+  "diciembre"
+];
+var SPANISH_MONTHS_SHORT = [
+  "ene",
+  "feb",
+  "mar",
+  "abr",
+  "may",
+  "jun",
+  "jul",
+  "ago",
+  "sep",
+  "oct",
+  "nov",
+  "dic"
+];
+function normalizeIdentificationMode(mode) {
+  if (mode === "document_number_only" || mode === "both" || mode === "folio_only") {
+    return mode;
+  }
+  return "folio_only";
+}
+function serviceUsesFolio(mode) {
+  const normalized = normalizeIdentificationMode(mode);
+  return normalized === "folio_only" || normalized === "both";
+}
+function serviceUsesDocumentNumber(mode) {
+  const normalized = normalizeIdentificationMode(mode);
+  return normalized === "document_number_only" || normalized === "both";
+}
+function buildFolioPatternFromParts(parts) {
+  const sep = typeof parts.separator === "string" ? parts.separator : "-";
+  const hasText = Boolean(parts.additionalText && parts.additionalText.trim());
+  const includeYear = parts.includeYear !== false;
+  const segments = ["{PREFIX}"];
+  if (hasText) {
+    segments.push("{TEXT}");
+  }
+  if (includeYear) {
+    segments.push("{YYYY}");
+  }
+  segments.push("{SEQ}");
+  return segments.join(sep);
+}
+function formatServerOrPreviewFolio(config, sequenceNumber, year) {
+  const cleanPrefix = (config?.prefix || "UNX-DOC").trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "-") || "UNX-DOC";
+  const cleanExtra = (config?.additionalText || "").trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "-");
+  const padWidth = Math.min(10, Math.max(2, Math.floor(Number(config?.padding || 4))));
+  const seqNum = Math.max(
+    1,
+    Math.floor(Number(sequenceNumber ?? config?.nextConsecutive ?? 1))
+  );
+  const seqStr = String(seqNum).padStart(padWidth, "0");
+  const effectiveYear = Math.floor(Number(year || (/* @__PURE__ */ new Date()).getFullYear()));
+  const yyyy = String(effectiveYear);
+  const yy = yyyy.slice(-2);
+  let pattern = (config?.pattern || "").trim();
+  if (!pattern) {
+    pattern = buildFolioPatternFromParts({
+      additionalText: cleanExtra,
+      includeYear: config?.includeYear !== false,
+      separator: config?.separator ?? "-"
+    });
+  }
+  let raw = pattern.replace(/\{PREFIX\}/gi, cleanPrefix).replace(/\{TEXT\}/gi, cleanExtra).replace(/\{YYYY\}/gi, yyyy).replace(/\{YY\}/gi, yy).replace(/\{SEQ\}/gi, seqStr).replace(/\{NNN\}/gi, seqStr);
+  raw = raw.replace(/[^a-zA-Z0-9_-]/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "").slice(0, 64);
+  return raw || `${cleanPrefix}-${yyyy}-${seqStr}`;
+}
+function createDefaultDocumentNumberConfig(prefix = "U") {
+  const cleanPrefix = (prefix || "U").trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "").slice(0, 16) || "U";
+  return {
+    prefix: cleanPrefix,
+    additionalText: "",
+    separator: " ",
+    digitLength: 7,
+    nextConsecutive: 1,
+    resetPolicy: "never",
+    pattern: "{PREFIX}{SEP}{SEQ}",
+    allowManualOverride: false
+  };
+}
+function normalizeDocumentNumberConfig(raw, fallbackPrefix = "U") {
+  const base = createDefaultDocumentNumberConfig(fallbackPrefix);
+  const prefix = typeof raw?.prefix === "string" && raw.prefix.trim() ? raw.prefix.trim().toUpperCase().slice(0, 24) : base.prefix;
+  const additionalText = typeof raw?.additionalText === "string" ? raw.additionalText.trim().toUpperCase().slice(0, 24) : "";
+  const separator = typeof raw?.separator === "string" ? raw.separator.slice(0, 4) : base.separator;
+  const digitLength = Math.min(
+    12,
+    Math.max(1, Math.floor(Number(raw?.digitLength || base.digitLength)))
+  );
+  const nextConsecutive = Math.max(
+    1,
+    Math.floor(Number(raw?.nextConsecutive || base.nextConsecutive))
+  );
+  const resetPolicy = raw?.resetPolicy === "annual" || raw?.resetPolicy === "monthly" || raw?.resetPolicy === "never" ? raw.resetPolicy : "never";
+  const pattern = typeof raw?.pattern === "string" && raw.pattern.trim() ? raw.pattern.trim().slice(0, 64) : additionalText ? "{PREFIX}{SEP}{TEXT}{SEP}{SEQ}" : "{PREFIX}{SEP}{SEQ}";
+  return {
+    prefix,
+    additionalText,
+    separator,
+    digitLength,
+    nextConsecutive,
+    resetPolicy,
+    pattern,
+    allowManualOverride: raw?.allowManualOverride === true
+  };
+}
+function formatDocumentNumberFromConfig(config, sequenceNumber, dateParts) {
+  const cfg = normalizeDocumentNumberConfig(config);
+  const seqNum = Math.max(
+    1,
+    Math.floor(Number(sequenceNumber ?? cfg.nextConsecutive ?? 1))
+  );
+  const seqStr = String(seqNum).padStart(cfg.digitLength, "0");
+  const nowYear = dateParts?.year || (/* @__PURE__ */ new Date()).getFullYear();
+  const nowMonth = dateParts?.month || (/* @__PURE__ */ new Date()).getMonth() + 1;
+  const yyyy = String(nowYear);
+  const yy = yyyy.slice(-2);
+  const mm = String(nowMonth).padStart(2, "0");
+  let formatted = (cfg.pattern || "{PREFIX}{SEP}{SEQ}").replace(/\{PREFIX\}/gi, cfg.prefix).replace(/\{TEXT\}/gi, cfg.additionalText || "").replace(/\{SEP\}/gi, cfg.separator).replace(/\{YYYY\}/gi, yyyy).replace(/\{YY\}/gi, yy).replace(/\{MM\}/gi, mm).replace(/\{SEQ\}/gi, seqStr);
+  if (cfg.separator) {
+    const escapedSep = cfg.separator.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    formatted = formatted.replace(new RegExp(`(${escapedSep}){2,}`, "g"), cfg.separator);
+    formatted = formatted.replace(new RegExp(`^${escapedSep}|${escapedSep}$`, "g"), "");
+  }
+  return formatted.replace(/\s{2,}/g, " ").trim().slice(0, 64);
+}
+function validateDocumentNumberString(raw) {
+  const collapsed = (raw || "").replace(/\s+/g, " ").trim();
+  if (collapsed.length < 2 || collapsed.length > 64) {
+    return {
+      valid: false,
+      normalized: collapsed,
+      reason: "El n\xFAmero de documento debe tener entre 2 y 64 caracteres."
+    };
+  }
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9 _./-]{0,62}[a-zA-Z0-9]$/.test(collapsed)) {
+    return {
+      valid: false,
+      normalized: collapsed,
+      reason: "El n\xFAmero de documento solo admite letras, n\xFAmeros, espacios, guiones (-), puntos (.) o diagonales (/), sin espacios al inicio ni al final."
+    };
+  }
+  return { valid: true, normalized: collapsed };
+}
+function buildDocumentNumberLookupKey(rawDocumentNumber) {
+  const clean = (rawDocumentNumber || "").replace(/\s+/g, " ").trim().toUpperCase();
+  if (!clean) return "";
+  let encoded = "";
+  for (let i = 0; i < clean.length; i += 1) {
+    const ch = clean[i];
+    if (/[A-Z0-9]/.test(ch)) {
+      encoded += ch;
+    } else if (ch === " ") {
+      encoded += "_";
+    } else if (ch === "-") {
+      encoded += "-H-";
+    } else if (ch === "_") {
+      encoded += "-U-";
+    } else if (ch === ".") {
+      encoded += "-D-";
+    } else if (ch === "/") {
+      encoded += "-S-";
+    }
+  }
+  return `DOCNUM_${encoded}`.slice(0, 120);
+}
+function getDocumentNumberPeriodKey(resetPolicy, year, month) {
+  if (resetPolicy === "annual") {
+    return String(year);
+  }
+  if (resetPolicy === "monthly") {
+    return `${year}-${String(month).padStart(2, "0")}`;
+  }
+  return "all";
+}
+function normalizeDateConfig(raw) {
+  const preset = raw?.preset === "iso" || raw?.preset === "mdy_slash" || raw?.preset === "dmy_slash" || raw?.preset === "spanish_long" || raw?.preset === "spanish_long_year" || raw?.preset === "custom" ? raw.preset : "iso";
+  const presetMeta = DOCUMENT_DATE_PRESETS.find((p) => p.preset === preset);
+  return {
+    preset,
+    customPattern: preset === "custom" ? (raw?.customPattern || "D [de] MMMM [de] YYYY").trim() : presetMeta?.pattern || "YYYY-MM-DD"
+  };
+}
+function daysInCalendarMonth(year, month) {
+  if (month === 2) {
+    const isLeap = year % 4 === 0 && year % 100 !== 0 || year % 400 === 0;
+    return isLeap ? 29 : 28;
+  }
+  if ([4, 6, 9, 11].includes(month)) return 30;
+  return 31;
+}
+function parseIsoDateParts(raw) {
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  const match = /^(\d{4})-(\d{2})-(\d{2})(?:$|[T\s])/.exec(trimmed);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (!Number.isInteger(year) || year < 1e3 || year > 9999) return null;
+  if (!Number.isInteger(month) || month < 1 || month > 12) return null;
+  const maxDay = daysInCalendarMonth(year, month);
+  if (!Number.isInteger(day) || day < 1 || day > maxDay) return null;
+  return { year, month, day };
+}
+function formatIsoDatePartsToCanonical(parts) {
+  const y = String(parts.year).padStart(4, "0");
+  const m = String(parts.month).padStart(2, "0");
+  const d = String(parts.day).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+function isValidIsoDateString(raw) {
+  if (!raw || typeof raw !== "string") return false;
+  return /^\d{4}-\d{2}-\d{2}$/.test(raw.trim()) && parseIsoDateParts(raw.trim()) !== null;
+}
+var SUPPORTED_DATE_TOKENS = [
+  "YYYY",
+  "YY",
+  "MMMM",
+  "MMM",
+  "MM",
+  "M",
+  "DD",
+  "D"
+];
+function parseAndValidateDateFormatPattern(pattern) {
+  const trimmed = (pattern || "").trim();
+  if (!trimmed) {
+    return {
+      valid: false,
+      segments: [],
+      reason: "El patr\xF3n personalizado de fecha no puede estar vac\xEDo."
+    };
+  }
+  if (trimmed.length > 80) {
+    return {
+      valid: false,
+      segments: [],
+      reason: "El patr\xF3n personalizado no puede superar 80 caracteres."
+    };
+  }
+  const segments = [];
+  let tokenCount = 0;
+  let i = 0;
+  while (i < trimmed.length) {
+    const ch = trimmed[i];
+    if (ch === "[") {
+      const closeIdx = trimmed.indexOf("]", i + 1);
+      if (closeIdx === -1) {
+        return {
+          valid: false,
+          segments: [],
+          reason: 'Falta cerrar un corchete "]" en el texto literal del formato de fecha.'
+        };
+      }
+      const literalText = trimmed.slice(i + 1, closeIdx);
+      if (literalText.includes("[")) {
+        return {
+          valid: false,
+          segments: [],
+          reason: 'No se permiten corchetes anidados "[" dentro de un literal.'
+        };
+      }
+      segments.push({ type: "literal", value: literalText });
+      i = closeIdx + 1;
+      continue;
+    }
+    if (ch === "]") {
+      return {
+        valid: false,
+        segments: [],
+        reason: 'Corchete de cierre "]" sin su apertura "[" correspondiente.'
+      };
+    }
+    if (/[A-Za-z]/.test(ch)) {
+      const rest = trimmed.slice(i);
+      const wordMatch = /^[A-Za-z]+/.exec(rest);
+      const word = wordMatch ? wordMatch[0] : ch;
+      const matchedToken = SUPPORTED_DATE_TOKENS.find((tok) => tok === word);
+      if (!matchedToken) {
+        return {
+          valid: false,
+          segments: [],
+          reason: `Token o palabra no reconocida "${word}". Use \xFAnicamente YYYY, YY, MMMM, MMM, MM, M, DD, D; el texto literal como "de" debe ir entre corchetes (ejemplo: D [de] MMMM [de] YYYY).`
+        };
+      }
+      segments.push({ type: "token", token: matchedToken });
+      tokenCount += 1;
+      i += word.length;
+      continue;
+    }
+    if (/[\s\-/.,:]/.test(ch) || /[0-9]/.test(ch)) {
+      segments.push({ type: "literal", value: ch });
+      i += 1;
+      continue;
+    }
+    return {
+      valid: false,
+      segments: [],
+      reason: `Car\xE1cter no admitido "${ch}" fuera de corchetes. Si es texto literal, enci\xE9rrelo en [...].`
+    };
+  }
+  if (tokenCount === 0) {
+    return {
+      valid: false,
+      segments: [],
+      reason: "El formato debe incluir al menos un token de fecha (como DD, MM, MMMM o YYYY)."
+    };
+  }
+  return { valid: true, segments };
+}
+function validateDateFormatPattern(pattern) {
+  const res = parseAndValidateDateFormatPattern(pattern);
+  return { valid: res.valid, reason: res.reason };
+}
+function getPatternForDateConfig(config) {
+  const preset = config?.preset || "iso";
+  if (preset === "custom") {
+    return (config?.customPattern || "D [de] MMMM [de] YYYY").trim();
+  }
+  const found = DOCUMENT_DATE_PRESETS.find((p) => p.preset === preset);
+  return found?.pattern || "YYYY-MM-DD";
+}
+function formatIsoDateWithConfig(rawIsoDate, dateConfig) {
+  const parts = parseIsoDateParts(rawIsoDate);
+  if (!parts) {
+    return typeof rawIsoDate === "string" ? rawIsoDate.trim() : "";
+  }
+  const pattern = getPatternForDateConfig(dateConfig);
+  const parsed = parseAndValidateDateFormatPattern(pattern);
+  if (!parsed.valid) {
+    return formatIsoDatePartsToCanonical(parts);
+  }
+  const yyyy = String(parts.year).padStart(4, "0");
+  const yy = yyyy.slice(-2);
+  const mm = String(parts.month).padStart(2, "0");
+  const m = String(parts.month);
+  const mmmm = SPANISH_MONTHS_LONG[parts.month - 1];
+  const mmm = SPANISH_MONTHS_SHORT[parts.month - 1];
+  const dd = String(parts.day).padStart(2, "0");
+  const d = String(parts.day);
+  return parsed.segments.map((seg) => {
+    if (seg.type === "literal") return seg.value;
+    switch (seg.token) {
+      case "YYYY":
+        return yyyy;
+      case "YY":
+        return yy;
+      case "MMMM":
+        return mmmm;
+      case "MMM":
+        return mmm;
+      case "MM":
+        return mm;
+      case "M":
+        return m;
+      case "DD":
+        return dd;
+      case "D":
+        return d;
+    }
+  }).join("");
+}
+function isValidIanaTimezone(timezone) {
+  if (!timezone || typeof timezone !== "string" || !timezone.trim()) return false;
+  try {
+    new Intl.DateTimeFormat("en-CA", { timeZone: timezone.trim() }).format(/* @__PURE__ */ new Date());
+    return true;
+  } catch {
+    return false;
+  }
+}
+function getServerTodayIsoInTimezone(timezone, now = /* @__PURE__ */ new Date()) {
+  const tz = isValidIanaTimezone(timezone) ? timezone.trim() : DEFAULT_INSTITUTIONAL_TIMEZONE;
+  try {
+    const formatted = new Intl.DateTimeFormat("en-CA", {
+      timeZone: tz,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit"
+    }).format(now);
+    if (isValidIsoDateString(formatted)) {
+      return formatted;
+    }
+  } catch {
+  }
+  return now.toISOString().slice(0, 10);
+}
+function normalizeDocumentValidityConfig(raw) {
+  const mode = raw?.mode === "indefinite" || raw?.mode === "days" || raw?.mode === "months" || raw?.mode === "years" || raw?.mode === "specific_date" ? raw.mode : "indefinite";
+  const indefiniteDisplayMode = raw?.indefiniteDisplayMode === "empty" || raw?.indefiniteDisplayMode === "indefinite_label" || raw?.indefiniteDisplayMode === "custom_text" ? raw.indefiniteDisplayMode : "indefinite_label";
+  const amount = mode === "days" || mode === "months" || mode === "years" ? Math.max(1, Math.min(36500, Math.floor(Number(raw?.amount || 1)))) : void 0;
+  const timezone = isValidIanaTimezone(raw?.timezone) ? raw.timezone.trim() : DEFAULT_INSTITUTIONAL_TIMEZONE;
+  return {
+    mode,
+    ...amount !== void 0 ? { amount } : {},
+    timezone,
+    indefiniteDisplayMode,
+    indefiniteCustomText: typeof raw?.indefiniteCustomText === "string" ? raw.indefiniteCustomText.trim().slice(0, 120) : "Vigencia indefinida",
+    allowManualOverride: raw?.allowManualOverride === true
+  };
+}
+function addCalendarDaysToIsoDate(isoDate, days) {
+  const parts = parseIsoDateParts(isoDate);
+  if (!parts) return isoDate;
+  const utc = new Date(Date.UTC(parts.year, parts.month - 1, parts.day + days));
+  return formatIsoDatePartsToCanonical({
+    year: utc.getUTCFullYear(),
+    month: utc.getUTCMonth() + 1,
+    day: utc.getUTCDate()
+  });
+}
+function addCalendarMonthsToIsoDate(isoDate, months) {
+  const parts = parseIsoDateParts(isoDate);
+  if (!parts) return isoDate;
+  const totalMonths = parts.year * 12 + (parts.month - 1) + months;
+  const targetYear = Math.floor(totalMonths / 12);
+  const targetMonth = totalMonths % 12 + 1;
+  const clampedDay = Math.min(parts.day, daysInCalendarMonth(targetYear, targetMonth));
+  return formatIsoDatePartsToCanonical({
+    year: targetYear,
+    month: targetMonth,
+    day: clampedDay
+  });
+}
+function addCalendarYearsToIsoDate(isoDate, years) {
+  const parts = parseIsoDateParts(isoDate);
+  if (!parts) return isoDate;
+  const targetYear = parts.year + years;
+  const clampedDay = Math.min(parts.day, daysInCalendarMonth(targetYear, parts.month));
+  return formatIsoDatePartsToCanonical({
+    year: targetYear,
+    month: parts.month,
+    day: clampedDay
+  });
+}
+function computeDocumentExpirationDate(input) {
+  const startParts = parseIsoDateParts(input.startDateISO);
+  if (!startParts) {
+    return {
+      valid: false,
+      startDateISO: input.startDateISO,
+      expiresAtISO: "",
+      mode: "indefinite",
+      reason: "La fecha de inicio o emisi\xF3n no tiene un formato calendario v\xE1lido (YYYY-MM-DD)."
+    };
+  }
+  const canonicalStart = formatIsoDatePartsToCanonical(startParts);
+  const cfg = normalizeDocumentValidityConfig(input.config);
+  if (cfg.mode === "indefinite") {
+    return {
+      valid: true,
+      startDateISO: canonicalStart,
+      expiresAtISO: "",
+      mode: "indefinite"
+    };
+  }
+  if (cfg.mode === "days") {
+    const amount = Math.max(1, Math.floor(cfg.amount || 1));
+    return {
+      valid: true,
+      startDateISO: canonicalStart,
+      expiresAtISO: addCalendarDaysToIsoDate(canonicalStart, amount),
+      mode: "days"
+    };
+  }
+  if (cfg.mode === "months") {
+    const amount = Math.max(1, Math.floor(cfg.amount || 1));
+    return {
+      valid: true,
+      startDateISO: canonicalStart,
+      expiresAtISO: addCalendarMonthsToIsoDate(canonicalStart, amount),
+      mode: "months"
+    };
+  }
+  if (cfg.mode === "years") {
+    const amount = Math.max(1, Math.floor(cfg.amount || 1));
+    return {
+      valid: true,
+      startDateISO: canonicalStart,
+      expiresAtISO: addCalendarYearsToIsoDate(canonicalStart, amount),
+      mode: "years"
+    };
+  }
+  const specificRaw = (input.specificExpirationDateISO || "").trim();
+  const specificParts = parseIsoDateParts(specificRaw);
+  if (!specificParts) {
+    return {
+      valid: false,
+      startDateISO: canonicalStart,
+      expiresAtISO: "",
+      mode: "specific_date",
+      reason: "Este servicio exige indicar una fecha determinada de vencimiento v\xE1lida (YYYY-MM-DD)."
+    };
+  }
+  const canonicalSpecific = formatIsoDatePartsToCanonical(specificParts);
+  if (canonicalSpecific < canonicalStart) {
+    return {
+      valid: false,
+      startDateISO: canonicalStart,
+      expiresAtISO: "",
+      mode: "specific_date",
+      reason: `La fecha de vencimiento (${canonicalSpecific}) no puede ser anterior a la fecha de emisi\xF3n (${canonicalStart}).`
+    };
+  }
+  return {
+    valid: true,
+    startDateISO: canonicalStart,
+    expiresAtISO: canonicalSpecific,
+    mode: "specific_date"
+  };
+}
+function formatValiditySummary(config, expiresAtISO, dateConfig) {
+  const cfg = normalizeDocumentValidityConfig(config);
+  if (cfg.mode === "indefinite") {
+    if (cfg.indefiniteDisplayMode === "custom_text" && cfg.indefiniteCustomText) {
+      return cfg.indefiniteCustomText;
+    }
+    return "Vigencia indefinida";
+  }
+  if (cfg.mode === "days") {
+    const n = Math.max(1, cfg.amount || 1);
+    return n === 1 ? "1 d\xEDa" : `${n} d\xEDas`;
+  }
+  if (cfg.mode === "months") {
+    const n = Math.max(1, cfg.amount || 1);
+    return n === 1 ? "1 mes" : `${n} meses`;
+  }
+  if (cfg.mode === "years") {
+    const n = Math.max(1, cfg.amount || 1);
+    return n === 1 ? "1 a\xF1o" : `${n} a\xF1os`;
+  }
+  if (expiresAtISO && isValidIsoDateString(expiresAtISO)) {
+    return `Hasta el ${formatIsoDateWithConfig(expiresAtISO, dateConfig)}`;
+  }
+  return "Fecha determinada";
+}
+function resolveExpirationVariableDisplay(expiresAtISO, validityConfig, dateConfig) {
+  const cleanExp = typeof expiresAtISO === "string" ? expiresAtISO.trim() : "";
+  if (cleanExp && isValidIsoDateString(cleanExp)) {
+    return formatIsoDateWithConfig(cleanExp, dateConfig);
+  }
+  const cfg = normalizeDocumentValidityConfig(validityConfig);
+  if (cfg.indefiniteDisplayMode === "empty") {
+    return "";
+  }
+  if (cfg.indefiniteDisplayMode === "custom_text") {
+    return cfg.indefiniteCustomText || "";
+  }
+  return "Vigencia indefinida";
+}
 
 // server/routes/api.ts
 function isPrivateOrLocalHost(hostname) {
@@ -1218,11 +1907,13 @@ function isResourceWithinValidityDates(validFrom, validUntil) {
 }
 function buildIntegrityTuple(input) {
   const canonicalPayload = JSON.stringify({
-    folio: input.folio.slice(0, 64),
+    folio: (input.folio || "").slice(0, 64),
+    documentNumber: (input.documentNumber || "").slice(0, 64),
     title: input.title.slice(0, 200),
     category: input.category.slice(0, 64),
     issuingAuthority: input.issuingAuthority.slice(0, 160),
     issueDate: input.issueDate.slice(0, 40),
+    expiresAtISO: (input.expiresAtISO || "").slice(0, 40),
     issuedByUid: input.uid,
     nonce: crypto3.randomBytes(4).toString("hex")
   });
@@ -1924,108 +2615,208 @@ function createApiRouter() {
       });
     }
   );
-  router.post(
-    "/documents/next-folio",
-    verifyBearerToken,
-    requireAdminAuthorization(),
-    async (req, res) => {
-      const adminAuth = req.adminAuth;
-      const callerUid = req.authUser.uid;
-      if (!adminAuth.isRootAdmin) {
-        if (!adminAuth.modules.documents && !adminAuth.modules.documentary_office) {
-          res.status(403).json({
-            error: "Acceso denegado. Se requiere autorizaci\xF3n en Documentaci\xF3n."
-          });
-          return;
-        }
-        const hasIssuerPerm = adminAuth.granularPermissions.issueManualDocuments || adminAuth.granularPermissions.approveDocuments || adminAuth.granularPermissions.reissueDocuments;
-        if (!hasIssuerPerm) {
-          res.status(403).json({
-            error: "No cuenta con permiso granular para asignar folios oficiales."
-          });
-          return;
-        }
-      }
-      const body = req.body || {};
-      const serviceId = typeof body.serviceId === "string" ? body.serviceId.trim() : "";
-      const allowForReissue = body.allowForReissue === true;
-      if (!serviceId || !/^[a-zA-Z0-9_-]{1,128}$/.test(serviceId)) {
-        res.status(400).json({ error: "Identificador de servicio documental inv\xE1lido." });
-        return;
-      }
-      const svc = await fetchFirestoreRestDoc(
-        "documentServices",
-        serviceId,
-        req.rawBearerToken
-      );
-      if (!svc) {
-        res.status(404).json({ error: "El servicio documental indicado no existe." });
-        return;
-      }
-      const status = typeof svc.status === "string" ? svc.status : "";
-      if (!allowForReissue && !["enabled", "published"].includes(status)) {
+  const handleAllocateServiceIdentifiers = async (req, res) => {
+    const adminAuth = req.adminAuth;
+    const callerUid = req.authUser.uid;
+    if (!adminAuth.isRootAdmin) {
+      if (!adminAuth.modules.documents && !adminAuth.modules.documentary_office) {
         res.status(403).json({
-          error: `El servicio se encuentra en estado "${status}" y no puede asignar folios para nuevas emisiones.`
+          error: "Acceso denegado. Se requiere autorizaci\xF3n en Documentaci\xF3n."
         });
         return;
       }
-      const emissionConfig = svc.emissionConfig || {};
-      const folioConfig = svc.folioConfig || {};
+      const hasIssuerPerm = adminAuth.granularPermissions.issueManualDocuments || adminAuth.granularPermissions.approveDocuments || adminAuth.granularPermissions.reissueDocuments;
+      if (!hasIssuerPerm) {
+        res.status(403).json({
+          error: "No cuenta con permiso granular para asignar identificadores oficiales."
+        });
+        return;
+      }
+    }
+    const body = req.body || {};
+    const serviceId = typeof body.serviceId === "string" ? body.serviceId.trim() : "";
+    const allowForReissue = body.allowForReissue === true;
+    const specificExpirationDate = typeof body.specificExpirationDate === "string" ? body.specificExpirationDate.trim() : "";
+    if (!serviceId || !/^[a-zA-Z0-9_-]{1,128}$/.test(serviceId)) {
+      res.status(400).json({ error: "Identificador de servicio documental inv\xE1lido." });
+      return;
+    }
+    const svc = await fetchFirestoreRestDoc(
+      "documentServices",
+      serviceId,
+      req.rawBearerToken
+    );
+    if (!svc) {
+      res.status(404).json({ error: "El servicio documental indicado no existe." });
+      return;
+    }
+    const status = typeof svc.status === "string" ? svc.status : "";
+    if (!allowForReissue && !["enabled", "published"].includes(status)) {
+      res.status(403).json({
+        error: `El servicio se encuentra en estado "${status}" y no puede asignar identificadores para nuevas emisiones.`
+      });
+      return;
+    }
+    const identificationMode = normalizeIdentificationMode(
+      typeof svc.identificationMode === "string" ? svc.identificationMode : void 0
+    );
+    const usesFolio = serviceUsesFolio(identificationMode);
+    const usesDocNum = serviceUsesDocumentNumber(identificationMode);
+    const emissionConfig = svc.emissionConfig || {};
+    const folioConfig = svc.folioConfig || {};
+    const docNumConfig = normalizeDocumentNumberConfig(
+      svc.documentNumberConfig || {}
+    );
+    const validityConfig = normalizeDocumentValidityConfig(
+      svc.validityConfig || {}
+    );
+    const dateConfig = normalizeDateConfig(
+      svc.dateConfig || {}
+    );
+    const serverIssuedAtISO = (/* @__PURE__ */ new Date()).toISOString();
+    const serverIssueDate = getServerTodayIsoInTimezone(validityConfig.timezone);
+    const todayParts = parseIsoDateParts(serverIssueDate) || {
+      year: (/* @__PURE__ */ new Date()).getFullYear(),
+      month: (/* @__PURE__ */ new Date()).getMonth() + 1,
+      day: (/* @__PURE__ */ new Date()).getDate()
+    };
+    let allocatedFolio = "";
+    let folioSequence = 0;
+    let folioYear = todayParts.year;
+    if (usesFolio) {
       const prefix = typeof folioConfig.prefix === "string" && folioConfig.prefix.trim() ? folioConfig.prefix.trim() : typeof emissionConfig.folioPrefix === "string" && emissionConfig.folioPrefix.trim() ? emissionConfig.folioPrefix.trim() : "UNX-DOC";
-      const pattern = typeof folioConfig.pattern === "string" && folioConfig.pattern.trim() ? folioConfig.pattern.trim() : "{PREFIX}-{YYYY}-{SEQ}";
-      const padding = Number(folioConfig.padding || 4);
       const nextConsecutive = Math.max(1, Number(folioConfig.nextConsecutive || 1));
       const annualReset = folioConfig.annualReset !== false;
-      const currentYear = (/* @__PURE__ */ new Date()).getFullYear();
       for (let guard = 0; guard < 5; guard += 1) {
         const inc = await runAtomicCounterIncrement({
           serviceId,
           prefix,
           initialNextConsecutive: nextConsecutive,
           annualReset,
-          currentYear,
+          resetPolicy: annualReset ? "annual" : "never",
+          periodKey: annualReset ? String(todayParts.year) : "all",
+          currentYear: todayParts.year,
           updatedByUid: callerUid,
-          rawBearerToken: req.rawBearerToken
+          rawBearerToken: req.rawBearerToken,
+          collectionName: "documentCounters"
         });
         if (!inc.ok) {
           res.status(500).json({ error: inc.error });
           return;
         }
-        const candidateFolio = formatServerFolio({
-          prefix,
-          pattern,
-          sequenceNumber: inc.sequenceNumber,
-          padding,
-          year: inc.year
-        });
-        const existingCheck = await checkFirestoreDocExists(
-          "documentVerifications",
-          candidateFolio,
-          req.rawBearerToken
+        const candidateFolio = formatServerOrPreviewFolio(
+          { ...folioConfig, prefix },
+          inc.sequenceNumber,
+          inc.year
         );
-        if (existingCheck.error) {
+        const avail = await verifyFolioGlobalAvailability({
+          folio: candidateFolio,
+          rawBearerToken: req.rawBearerToken
+        });
+        if (avail.httpError) {
           res.status(502).json({
-            error: `No fue posible comprobar unicidad del folio ${candidateFolio}: ${existingCheck.error}`
+            error: `No fue posible comprobar unicidad del folio ${candidateFolio}: ${avail.httpError}`
           });
           return;
         }
-        if (!existingCheck.exists) {
-          const serverIssuedAtISO = (/* @__PURE__ */ new Date()).toISOString();
-          res.json({
-            ok: true,
-            folio: candidateFolio,
-            sequenceNumber: inc.sequenceNumber,
-            year: inc.year,
-            serverIssueDate: serverIssuedAtISO.slice(0, 10),
-            serverIssuedAtISO
-          });
-          return;
+        if (avail.available) {
+          allocatedFolio = candidateFolio;
+          folioSequence = inc.sequenceNumber;
+          folioYear = inc.year;
+          break;
         }
       }
-      res.status(409).json({
-        error: "Los siguientes consecutivos ya existen en el \xEDndice de verificaci\xF3n. Ajuste el consecutivo inicial en Configuraci\xF3n General del servicio."
-      });
+      if (!allocatedFolio) {
+        res.status(409).json({
+          error: "Los siguientes consecutivos de folio ya existen en el registro oficial. Ajuste el consecutivo inicial en Configuraci\xF3n General del servicio."
+        });
+        return;
+      }
     }
+    let allocatedDocumentNumber = "";
+    let docNumberSequence = 0;
+    if (usesDocNum) {
+      const periodKey = getDocumentNumberPeriodKey(
+        docNumConfig.resetPolicy,
+        todayParts.year,
+        todayParts.month
+      );
+      for (let guard = 0; guard < 5; guard += 1) {
+        const inc = await runAtomicCounterIncrement({
+          serviceId,
+          prefix: docNumConfig.prefix || "U",
+          initialNextConsecutive: docNumConfig.nextConsecutive,
+          annualReset: docNumConfig.resetPolicy === "annual",
+          resetPolicy: docNumConfig.resetPolicy,
+          periodKey,
+          currentYear: todayParts.year,
+          updatedByUid: callerUid,
+          rawBearerToken: req.rawBearerToken,
+          collectionName: "documentNumberCounters"
+        });
+        if (!inc.ok) {
+          res.status(500).json({ error: inc.error });
+          return;
+        }
+        const candidateDocNum = formatDocumentNumberFromConfig(
+          docNumConfig,
+          inc.sequenceNumber,
+          { year: todayParts.year, month: todayParts.month }
+        );
+        const avail = await verifyDocumentNumberGlobalAvailability({
+          documentNumber: candidateDocNum,
+          rawBearerToken: req.rawBearerToken
+        });
+        if (avail.httpError) {
+          res.status(502).json({ error: avail.httpError });
+          return;
+        }
+        if (avail.available) {
+          allocatedDocumentNumber = candidateDocNum;
+          docNumberSequence = inc.sequenceNumber;
+          break;
+        }
+      }
+      if (!allocatedDocumentNumber) {
+        res.status(409).json({
+          error: "Los siguientes consecutivos de n\xFAmero de documento ya est\xE1n ocupados. Ajuste la configuraci\xF3n num\xE9rica del servicio."
+        });
+        return;
+      }
+    }
+    const expEval = validityConfig.mode !== "specific_date" || specificExpirationDate ? computeDocumentExpirationDate({
+      startDateISO: serverIssueDate,
+      config: validityConfig,
+      specificExpirationDateISO: specificExpirationDate
+    }) : null;
+    const expiresAtISO = expEval && expEval.valid ? expEval.expiresAtISO : "";
+    const validitySummary = formatValiditySummary(validityConfig, expiresAtISO, dateConfig);
+    res.json({
+      ok: true,
+      identificationMode,
+      folio: allocatedFolio,
+      documentNumber: allocatedDocumentNumber,
+      sequenceNumber: folioSequence,
+      docNumberSequenceNumber: docNumberSequence,
+      year: folioYear,
+      serverIssueDate,
+      serverIssuedAtISO,
+      expiresAtISO,
+      validityMode: validityConfig.mode,
+      validitySummary
+    });
+  };
+  router.post(
+    "/documents/next-folio",
+    verifyBearerToken,
+    requireAdminAuthorization(),
+    handleAllocateServiceIdentifiers
+  );
+  router.post(
+    "/documents/allocate-identifiers",
+    verifyBearerToken,
+    requireAdminAuthorization(),
+    handleAllocateServiceIdentifiers
   );
   router.post(
     "/documents/validate-service-delete",
@@ -2054,10 +2845,11 @@ function createApiRouter() {
         res.status(404).json({ error: "El servicio documental no existe." });
         return;
       }
-      const [docsQuery, appsQuery, counterDoc] = await Promise.all([
+      const [docsQuery, appsQuery, counterDoc, docNumCounterDoc] = await Promise.all([
         runFirestoreEqualityQuery("documents", "serviceId", serviceId, req.rawBearerToken, 1),
         runFirestoreEqualityQuery("applications", "serviceId", serviceId, req.rawBearerToken, 1),
-        fetchFirestoreRestDoc("documentCounters", serviceId, req.rawBearerToken)
+        fetchFirestoreRestDoc("documentCounters", serviceId, req.rawBearerToken),
+        fetchFirestoreRestDoc("documentNumberCounters", serviceId, req.rawBearerToken)
       ]);
       if (docsQuery.error || appsQuery.error) {
         res.status(502).json({
@@ -2066,22 +2858,179 @@ function createApiRouter() {
         return;
       }
       const issuedCounter = counterDoc ? Number(counterDoc.counter || 0) : 0;
+      const issuedDocNumberCounter = docNumCounterDoc ? Number(docNumCounterDoc.counter || 0) : 0;
       const hasDocuments = docsQuery.count > 0;
       const hasApplications = appsQuery.count > 0;
-      const canDelete = !hasDocuments && !hasApplications && issuedCounter <= 0;
+      const canDelete = !hasDocuments && !hasApplications && issuedCounter <= 0 && issuedDocNumberCounter <= 0;
       const reasons = [];
       if (hasDocuments) reasons.push("existen documentos emitidos asociados");
       if (hasApplications) reasons.push("existen solicitudes hist\xF3ricas vinculadas");
       if (issuedCounter > 0) reasons.push(`se han asignado ${issuedCounter} folio(s)`);
+      if (issuedDocNumberCounter > 0) {
+        reasons.push(`se han asignado ${issuedDocNumberCounter} n\xFAmero(s) de documento`);
+      }
       res.json({
         ok: true,
         canDelete,
         counts: {
           hasDocuments,
           hasApplications,
-          issuedCounter
+          issuedCounter,
+          issuedDocNumberCounter
         },
-        reason: canDelete ? "El servicio no registra emisiones, folios ni solicitudes y puede eliminarse de forma segura." : `No se puede eliminar porque ${reasons.join(", ")}. Debe usar \xABArchivar\xBB para preservar el historial institucional.`
+        reason: canDelete ? "El servicio no registra emisiones, identificadores ni solicitudes y puede eliminarse de forma segura." : `No se puede eliminar porque ${reasons.join(", ")}. Debe usar \xABArchivar\xBB para preservar el historial institucional.`
+      });
+    }
+  );
+  router.post(
+    "/documents/validate-service-config",
+    verifyBearerToken,
+    requireAdminAuthorization(),
+    async (req, res) => {
+      const adminAuth = req.adminAuth;
+      if (!adminAuth.isRootAdmin && (!adminAuth.modules.documents || !adminAuth.granularPermissions.manageDocumentServices)) {
+        res.status(403).json({
+          error: "Acceso denegado. Se requiere permiso granular para configurar servicios documentales."
+        });
+        return;
+      }
+      const body = req.body || {};
+      const serviceId = typeof body.serviceId === "string" ? body.serviceId.trim() : "";
+      const rawEffects = body.institutionalEffects && typeof body.institutionalEffects === "object" ? body.institutionalEffects : void 0;
+      const normalizedEffects = normalizeServiceInstitutionalEffects(rawEffects);
+      const rawIdMode = body.identificationMode;
+      if (rawIdMode !== void 0 && rawIdMode !== "folio_only" && rawIdMode !== "document_number_only" && rawIdMode !== "both") {
+        res.status(400).json({
+          error: "Modalidad de identificaci\xF3n documental inv\xE1lida. Debe ser Solo folio, Solo n\xFAmero de documento o Ambos."
+        });
+        return;
+      }
+      const normalizedIdMode = normalizeIdentificationMode(
+        typeof rawIdMode === "string" ? rawIdMode : void 0
+      );
+      let normalizedDocNumConfig;
+      if (body.documentNumberConfig && typeof body.documentNumberConfig === "object") {
+        const rawDocNum = body.documentNumberConfig;
+        if (serviceUsesDocumentNumber(normalizedIdMode) && typeof rawDocNum.prefix === "string" && !rawDocNum.prefix.trim()) {
+          res.status(400).json({
+            error: "Cuando el servicio utiliza n\xFAmero de documento, debe especificar al menos un prefijo literal o alfanum\xE9rico."
+          });
+          return;
+        }
+        normalizedDocNumConfig = normalizeDocumentNumberConfig(rawDocNum);
+      }
+      let normalizedDateConfig;
+      if (body.dateConfig && typeof body.dateConfig === "object") {
+        normalizedDateConfig = normalizeDateConfig(
+          body.dateConfig
+        );
+        const pattern = getPatternForDateConfig(normalizedDateConfig);
+        const patternCheck = validateDateFormatPattern(pattern);
+        if (!patternCheck.valid) {
+          res.status(400).json({
+            error: patternCheck.reason || "El formato de fecha configurado no es v\xE1lido."
+          });
+          return;
+        }
+      }
+      let normalizedValidityConfig;
+      if (body.validityConfig && typeof body.validityConfig === "object") {
+        const rawVal = body.validityConfig;
+        if (rawVal.timezone !== void 0 && typeof rawVal.timezone === "string" && rawVal.timezone.trim() && !isValidIanaTimezone(rawVal.timezone)) {
+          res.status(400).json({
+            error: `La zona horaria institucional "${rawVal.timezone}" no es un identificador IANA v\xE1lido.`
+          });
+          return;
+        }
+        if ((rawVal.mode === "days" || rawVal.mode === "months" || rawVal.mode === "years") && (typeof rawVal.amount !== "number" || rawVal.amount < 1 || rawVal.amount > 36500)) {
+          res.status(400).json({
+            error: "La duraci\xF3n de vigencia debe ser un n\xFAmero entero entre 1 y 36500."
+          });
+          return;
+        }
+        normalizedValidityConfig = normalizeDocumentValidityConfig(rawVal);
+      }
+      const hasEffectsInPayload = rawEffects !== void 0;
+      const canConfigureStatuses = adminAuth.isRootAdmin || adminAuth.modules.statuses;
+      if (hasEffectsInPayload) {
+        if (serviceId) {
+          const existingSvc = await fetchFirestoreRestDoc(
+            "documentServices",
+            serviceId,
+            req.rawBearerToken
+          );
+          if (existingSvc) {
+            const existingEffects = normalizeServiceInstitutionalEffects(
+              existingSvc.institutionalEffects || void 0
+            );
+            const effectsChanged = JSON.stringify(existingEffects) !== JSON.stringify(normalizedEffects);
+            if (effectsChanged && (normalizedEffects.mode === "grant_statuses" || existingEffects.mode === "grant_statuses") && !canConfigureStatuses) {
+              res.status(403).json({
+                error: "Solo el Administrador Maestro o un operador con acceso al m\xF3dulo Estados Institucionales puede habilitar o modificar efectos institucionales en un servicio documental."
+              });
+              return;
+            }
+          } else if (normalizedEffects.mode === "grant_statuses" && !canConfigureStatuses) {
+            res.status(403).json({
+              error: "Solo el Administrador Maestro o un operador con acceso al m\xF3dulo Estados Institucionales puede configurar la concesi\xF3n de estados institucionales."
+            });
+            return;
+          }
+        } else if (normalizedEffects.mode === "grant_statuses" && !canConfigureStatuses) {
+          res.status(403).json({
+            error: "Solo el Administrador Maestro o un operador con acceso al m\xF3dulo Estados Institucionales puede configurar la concesi\xF3n de estados institucionales."
+          });
+          return;
+        }
+        if (normalizedEffects.mode === "grant_statuses") {
+          if (normalizedEffects.grantStatusIds.length === 0) {
+            res.status(400).json({
+              error: 'Debe seleccionar al menos un estado del cat\xE1logo de Estados Institucionales o elegir "Sin efecto institucional".'
+            });
+            return;
+          }
+          const allStatusesRes = await listCollectionDocsViaRest(
+            "institutionalStatuses",
+            req.rawBearerToken,
+            200
+          );
+          if (!allStatusesRes.ok) {
+            res.status(502).json({
+              error: "No fue posible consultar el cat\xE1logo de Estados Institucionales para validar los estados seleccionados."
+            });
+            return;
+          }
+          const statusMap = /* @__PURE__ */ new Map();
+          for (const st of allStatusesRes.docs) {
+            if (typeof st.statusId === "string") {
+              statusMap.set(st.statusId, st);
+            }
+          }
+          for (const stId of normalizedEffects.grantStatusIds) {
+            const stDoc = statusMap.get(stId);
+            if (!stDoc) {
+              res.status(400).json({
+                error: `El estado institucional "${stId}" no existe en el cat\xE1logo oficial de Estados Institucionales.`
+              });
+              return;
+            }
+            if (stDoc.isActive !== true) {
+              res.status(409).json({
+                error: `El estado "${String(stDoc.name || stId)}" est\xE1 inhabilitado en Estados Institucionales y no puede configurarse como efecto activo.`
+              });
+              return;
+            }
+          }
+        }
+      }
+      res.json({
+        ok: true,
+        ...hasEffectsInPayload ? { institutionalEffects: normalizedEffects } : {},
+        identificationMode: normalizedIdMode,
+        ...normalizedDocNumConfig ? { documentNumberConfig: normalizedDocNumConfig } : {},
+        ...normalizedDateConfig ? { dateConfig: normalizedDateConfig } : {},
+        ...normalizedValidityConfig ? { validityConfig: normalizedValidityConfig } : {},
+        validatedAtISO: (/* @__PURE__ */ new Date()).toISOString()
       });
     }
   );
@@ -2095,13 +3044,15 @@ function createApiRouter() {
       const body = req.body || {};
       const operation = body.operation === "reissue" ? "reissue" : body.operation === "approve_and_issue" ? "approve_and_issue" : "manual_issue";
       const folio = typeof body.folio === "string" ? body.folio.trim() : "";
+      const rawDocumentNumber = typeof body.documentNumber === "string" ? body.documentNumber.trim() : "";
       const title = typeof body.title === "string" ? body.title.trim() : "";
       const category = typeof body.category === "string" ? body.category.trim() : "";
       const accessTier = typeof body.accessTier === "string" ? body.accessTier.trim() : "";
       const issuingAuthority = typeof body.issuingAuthority === "string" ? body.issuingAuthority.trim() : "";
-      const serverIssueDate = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
-      const requestedIssueDate = typeof body.issueDate === "string" ? body.issueDate.trim() : serverIssueDate;
+      const requestedIssueDateRaw = typeof body.issueDate === "string" ? body.issueDate.trim() : "";
+      const specificExpirationDateRaw = typeof body.specificExpirationDate === "string" ? body.specificExpirationDate.trim() : typeof body.expiresAtISO === "string" ? body.expiresAtISO.trim() : "";
       const folioOverridden = body.folioOverridden === true;
+      const documentNumberOverridden = body.documentNumberOverridden === true;
       const overrideReason = typeof body.overrideReason === "string" ? body.overrideReason.trim() : "";
       const serviceId = typeof body.serviceId === "string" ? body.serviceId.trim() : "";
       const signatureIds = Array.isArray(body.signatureIds) ? body.signatureIds.filter((x) => typeof x === "string" && x.trim().length > 0) : [];
@@ -2119,15 +3070,9 @@ function createApiRouter() {
         });
         return;
       }
-      if (!folio || !title || !category || !issuingAuthority) {
+      if (!title || !category || !issuingAuthority) {
         res.status(400).json({
           error: "Faltan campos obligatorios para validar y emitir el documento."
-        });
-        return;
-      }
-      if (!/^[a-zA-Z0-9_-]{3,64}$/.test(folio)) {
-        res.status(400).json({
-          error: "El folio solo puede contener letras, n\xFAmeros, guiones y guion bajo (3 a 64 caracteres)."
         });
         return;
       }
@@ -2158,6 +3103,12 @@ function createApiRouter() {
         }
       }
       let serviceCategories = [category];
+      let effectiveMode = normalizeIdentificationMode(
+        typeof body.identificationMode === "string" ? body.identificationMode : void 0
+      );
+      let validityConfig = normalizeDocumentValidityConfig(void 0);
+      let dateConfig = normalizeDateConfig(void 0);
+      let serverIssueDate = getServerTodayIsoInTimezone(validityConfig.timezone);
       let effectiveIssueDate = serverIssueDate;
       let expectedEntityId = typeof body.issuerEntityId === "string" ? body.issuerEntityId.trim() : "";
       let expectedAuthorityId = typeof body.issuerAuthorityId === "string" ? body.issuerAuthorityId.trim() : "";
@@ -2180,6 +3131,17 @@ function createApiRouter() {
           });
           return;
         }
+        effectiveMode = normalizeIdentificationMode(
+          typeof svc.identificationMode === "string" ? svc.identificationMode : void 0
+        );
+        validityConfig = normalizeDocumentValidityConfig(
+          svc.validityConfig || {}
+        );
+        dateConfig = normalizeDateConfig(
+          svc.dateConfig || {}
+        );
+        serverIssueDate = getServerTodayIsoInTimezone(validityConfig.timezone);
+        effectiveIssueDate = serverIssueDate;
         if (!expectedEntityId && typeof svc.issuerEntityId === "string") {
           expectedEntityId = svc.issuerEntityId.trim();
         }
@@ -2201,10 +3163,21 @@ function createApiRouter() {
           serviceCategories.push("religious");
         }
         const folioConfig = svc.folioConfig || {};
-        const allowManualOverride = folioConfig.allowManualOverride === true;
-        const dateDiffersFromServer = Boolean(requestedIssueDate) && requestedIssueDate !== serverIssueDate;
-        if (folioOverridden || dateDiffersFromServer) {
-          if (!allowManualOverride) {
+        const docNumberConfig = normalizeDocumentNumberConfig(
+          svc.documentNumberConfig || {}
+        );
+        const allowManualFolioOrDate = folioConfig.allowManualOverride === true;
+        const allowManualDocNum = docNumberConfig.allowManualOverride === true;
+        const requestedIssueDate = requestedIssueDateRaw || serverIssueDate;
+        if (requestedIssueDateRaw && !isValidIsoDateString(requestedIssueDateRaw)) {
+          res.status(400).json({
+            error: "La fecha de emisi\xF3n debe utilizar un formato calendario v\xE1lido (YYYY-MM-DD)."
+          });
+          return;
+        }
+        const dateDiffersFromServer = Boolean(requestedIssueDateRaw) && requestedIssueDate !== serverIssueDate;
+        if (folioOverridden && serviceUsesFolio(effectiveMode) || dateDiffersFromServer) {
+          if (!allowManualFolioOrDate) {
             res.status(403).json({
               error: "Este servicio no autoriza la modificaci\xF3n manual del folio o de la fecha de emisi\xF3n."
             });
@@ -2216,7 +3189,21 @@ function createApiRouter() {
             });
             return;
           }
-          effectiveIssueDate = requestedIssueDate || serverIssueDate;
+          effectiveIssueDate = requestedIssueDate;
+        }
+        if (documentNumberOverridden && serviceUsesDocumentNumber(effectiveMode)) {
+          if (!allowManualDocNum) {
+            res.status(403).json({
+              error: "Este servicio no autoriza la captura o modificaci\xF3n manual del n\xFAmero de documento."
+            });
+            return;
+          }
+          if (overrideReason.length < 5) {
+            res.status(400).json({
+              error: "Debe indicar un motivo expl\xEDcito de al menos 5 caracteres para modificar manualmente el n\xFAmero de documento."
+            });
+            return;
+          }
         }
         const emissionConfig = svc.emissionConfig || {};
         const allowedModes = Array.isArray(emissionConfig.allowedModes) ? emissionConfig.allowedModes : [];
@@ -2242,8 +3229,83 @@ function createApiRouter() {
             });
             return;
           }
+          const svcEffects = normalizeServiceInstitutionalEffects(
+            svc.institutionalEffects || void 0
+          );
+          if (svcEffects.mode === "grant_statuses" && svcEffects.grantStatusIds.length > 0 && (svcEffects.triggerEvent === "document_issued" || svcEffects.triggerEvent === "either")) {
+            if (svcEffects.allowedGrantApproverCategories.length > 0 && (adminAuth.adminCategory === "none" || !svcEffects.allowedGrantApproverCategories.includes(
+              adminAuth.adminCategory
+            ))) {
+              res.status(403).json({
+                error: `Este servicio produce efectos institucionales y exige categor\xEDa autorizada para aprobar dicha concesi\xF3n (${svcEffects.allowedGrantApproverCategories.join(", ")}).`
+              });
+              return;
+            }
+            if (svcEffects.allowedGrantApproverAdminUids.length > 0 && !svcEffects.allowedGrantApproverAdminUids.includes(callerUid)) {
+              res.status(403).json({
+                error: "Este servicio produce efectos institucionales y su cuenta no figura como autoridad autorizada para aprobar dicha concesi\xF3n."
+              });
+              return;
+            }
+          }
         }
+      } else if (requestedIssueDateRaw && isValidIsoDateString(requestedIssueDateRaw)) {
+        effectiveIssueDate = requestedIssueDateRaw;
       }
+      const usesFolio = serviceUsesFolio(effectiveMode);
+      const usesDocNum = serviceUsesDocumentNumber(effectiveMode);
+      let effectiveFolio = "";
+      let effectiveDocumentNumber = "";
+      if (usesFolio) {
+        if (!folio) {
+          res.status(400).json({
+            error: "Este servicio requiere folio oficial para emitir el documento."
+          });
+          return;
+        }
+        if (!/^[a-zA-Z0-9_-]{3,64}$/.test(folio)) {
+          res.status(400).json({
+            error: "El folio solo puede contener letras, n\xFAmeros, guiones y guion bajo (3 a 64 caracteres)."
+          });
+          return;
+        }
+        effectiveFolio = folio;
+      }
+      if (usesDocNum) {
+        if (!rawDocumentNumber) {
+          res.status(400).json({
+            error: "Este servicio requiere n\xFAmero de documento para emitir el documento."
+          });
+          return;
+        }
+        const docNumEval = validateDocumentNumberString(rawDocumentNumber);
+        if (!docNumEval.valid) {
+          res.status(400).json({
+            error: docNumEval.reason || "N\xFAmero de documento inv\xE1lido."
+          });
+          return;
+        }
+        effectiveDocumentNumber = docNumEval.normalized;
+      }
+      const validityEval = computeDocumentExpirationDate({
+        startDateISO: effectiveIssueDate,
+        config: validityConfig,
+        specificExpirationDateISO: specificExpirationDateRaw
+      });
+      if (!validityEval.valid) {
+        res.status(400).json({
+          error: validityEval.reason || "No fue posible validar la vigencia y fecha de vencimiento del documento."
+        });
+        return;
+      }
+      const expiresAtISO = validityEval.expiresAtISO;
+      const validitySummary = formatValiditySummary(validityConfig, expiresAtISO, dateConfig);
+      const formattedIssueDate = formatIsoDateWithConfig(effectiveIssueDate, dateConfig);
+      const formattedExpirationDate = resolveExpirationVariableDisplay(
+        expiresAtISO,
+        validityConfig,
+        dateConfig
+      );
       if (expectedEntityId) {
         const entityActor = await fetchFirestoreRestDoc(
           "issuingActors",
@@ -2270,22 +3332,40 @@ function createApiRouter() {
           return;
         }
       }
-      const dupCheck = await checkFirestoreDocExists(
-        "documentVerifications",
-        folio,
-        req.rawBearerToken
-      );
-      if (dupCheck.error) {
-        res.status(502).json({
-          error: `No se pudo verificar disponibilidad del folio ${folio}: ${dupCheck.error}`
-        });
-        return;
+      if (usesFolio && effectiveFolio) {
+        const dupCheck = await checkFirestoreDocExists(
+          "documentVerifications",
+          effectiveFolio,
+          req.rawBearerToken
+        );
+        if (dupCheck.error) {
+          res.status(502).json({
+            error: `No se pudo verificar disponibilidad del folio ${effectiveFolio}: ${dupCheck.error}`
+          });
+          return;
+        }
+        if (dupCheck.exists) {
+          res.status(409).json({
+            error: `El folio "${effectiveFolio}" ya se encuentra registrado. Genere o utilice un folio distinto.`
+          });
+          return;
+        }
       }
-      if (dupCheck.exists) {
-        res.status(409).json({
-          error: `El folio "${folio}" ya se encuentra registrado. Genere o utilice un folio distinto.`
+      if (usesDocNum && effectiveDocumentNumber) {
+        const docNumAvail = await verifyDocumentNumberGlobalAvailability({
+          documentNumber: effectiveDocumentNumber,
+          rawBearerToken: req.rawBearerToken
         });
-        return;
+        if (docNumAvail.httpError) {
+          res.status(502).json({ error: docNumAvail.httpError });
+          return;
+        }
+        if (!docNumAvail.available) {
+          res.status(409).json({
+            error: docNumAvail.reason || `El n\xFAmero de documento "${effectiveDocumentNumber}" ya se encuentra registrado.`
+          });
+          return;
+        }
       }
       for (const sigId of signatureIds) {
         const sig = await fetchFirestoreRestDoc(
@@ -2400,18 +3480,30 @@ function createApiRouter() {
         }
       }
       const integrity = buildIntegrityTuple({
-        folio,
+        folio: effectiveFolio,
+        documentNumber: effectiveDocumentNumber,
         title,
         category,
         issuingAuthority,
         issueDate: effectiveIssueDate,
+        expiresAtISO,
         uid: callerUid
       });
       res.json({
         ok: true,
-        folio: folio.slice(0, 64),
+        identificationMode: effectiveMode,
+        folio: effectiveFolio.slice(0, 64),
+        documentNumber: effectiveDocumentNumber.slice(0, 64),
         issueDate: effectiveIssueDate,
         serverIssueDate,
+        validityStartDate: effectiveIssueDate,
+        expiresAtISO,
+        validityMode: validityConfig.mode,
+        validitySummary,
+        dateFormatPreset: dateConfig.preset,
+        dateFormatPattern: getPatternForDateConfig(dateConfig),
+        formattedIssueDate,
+        formattedExpirationDate,
         sha256Checksum: integrity.sha256Checksum,
         verificationCode: integrity.verificationCode,
         generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
@@ -2480,11 +3572,13 @@ function createApiRouter() {
       }
       const body = req.body || {};
       const folio = typeof body.folio === "string" ? body.folio.trim() : "";
+      const documentNumber = typeof body.documentNumber === "string" ? body.documentNumber.trim() : "";
       const title = typeof body.title === "string" ? body.title.trim() : "";
       const category = typeof body.category === "string" ? body.category.trim() : "";
       const issuingAuthority = typeof body.issuingAuthority === "string" ? body.issuingAuthority.trim() : "";
       const issueDate = typeof body.issueDate === "string" ? body.issueDate.trim() : "";
-      if (!folio || !title || !category || !issuingAuthority || !issueDate) {
+      const expiresAtISO = typeof body.expiresAtISO === "string" ? body.expiresAtISO.trim() : "";
+      if (!folio && !documentNumber || !title || !category || !issuingAuthority || !issueDate) {
         res.status(400).json({
           error: "Faltan campos obligatorios para generar la huella de verificaci\xF3n documental."
         });
@@ -2492,14 +3586,17 @@ function createApiRouter() {
       }
       const integrity = buildIntegrityTuple({
         folio,
+        documentNumber,
         title,
         category,
         issuingAuthority,
         issueDate,
+        expiresAtISO,
         uid: req.authUser.uid
       });
       res.json({
         folio: folio.slice(0, 64),
+        documentNumber: documentNumber.slice(0, 64),
         sha256Checksum: integrity.sha256Checksum,
         verificationCode: integrity.verificationCode,
         generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
@@ -2507,32 +3604,75 @@ function createApiRouter() {
       });
     }
   );
+  const handleCheckIdentifierAvailability = async (req, res) => {
+    const adminAuth = req.adminAuth;
+    if (!adminAuth.modules.documents && !adminAuth.modules.documentary_office && !adminAuth.modules.laws) {
+      res.status(403).json({
+        error: "Acceso denegado. Se requiere autorizaci\xF3n en Oficina Documental o Documentos Institucionales."
+      });
+      return;
+    }
+    const body = req.body || {};
+    const folio = typeof body.folio === "string" ? body.folio.trim() : "";
+    const documentNumber = typeof body.documentNumber === "string" ? body.documentNumber.trim() : "";
+    const excludeDocId = typeof body.excludeDocId === "string" ? body.excludeDocId.trim() : "";
+    if (documentNumber && !folio) {
+      const avail2 = await verifyDocumentNumberGlobalAvailability({
+        documentNumber,
+        rawBearerToken: req.rawBearerToken,
+        excludeDocId
+      });
+      if (avail2.httpError) {
+        res.status(502).json({ error: avail2.httpError });
+        return;
+      }
+      res.json({ available: avail2.available, reason: avail2.reason });
+      return;
+    }
+    if (folio && documentNumber) {
+      const [folioAvail, docNumAvail] = await Promise.all([
+        verifyFolioGlobalAvailability({
+          folio,
+          rawBearerToken: req.rawBearerToken,
+          excludeDocId
+        }),
+        verifyDocumentNumberGlobalAvailability({
+          documentNumber,
+          rawBearerToken: req.rawBearerToken,
+          excludeDocId
+        })
+      ]);
+      if (folioAvail.httpError || docNumAvail.httpError) {
+        res.status(502).json({ error: folioAvail.httpError || docNumAvail.httpError });
+        return;
+      }
+      const available = folioAvail.available && docNumAvail.available;
+      const reason = !folioAvail.available ? folioAvail.reason : !docNumAvail.available ? docNumAvail.reason : void 0;
+      res.json({ available, reason });
+      return;
+    }
+    const avail = await verifyFolioGlobalAvailability({
+      folio,
+      rawBearerToken: req.rawBearerToken,
+      excludeDocId
+    });
+    if (avail.httpError) {
+      res.status(502).json({ error: avail.httpError });
+      return;
+    }
+    res.json({ available: avail.available, reason: avail.reason });
+  };
   router.post(
     "/documents/check-folio-availability",
     verifyBearerToken,
     requireAdminAuthorization(),
-    async (req, res) => {
-      const adminAuth = req.adminAuth;
-      if (!adminAuth.modules.documents && !adminAuth.modules.documentary_office && !adminAuth.modules.laws) {
-        res.status(403).json({
-          error: "Acceso denegado. Se requiere autorizaci\xF3n en Oficina Documental o Documentos Institucionales."
-        });
-        return;
-      }
-      const body = req.body || {};
-      const folio = typeof body.folio === "string" ? body.folio.trim() : "";
-      const excludeDocId = typeof body.excludeDocId === "string" ? body.excludeDocId.trim() : "";
-      const avail = await verifyFolioGlobalAvailability({
-        folio,
-        rawBearerToken: req.rawBearerToken,
-        excludeDocId
-      });
-      if (avail.httpError) {
-        res.status(502).json({ error: avail.httpError });
-        return;
-      }
-      res.json({ available: avail.available, reason: avail.reason });
-    }
+    handleCheckIdentifierAvailability
+  );
+  router.post(
+    "/documents/check-identifier-availability",
+    verifyBearerToken,
+    requireAdminAuthorization(),
+    handleCheckIdentifierAvailability
   );
   router.post(
     "/documents/validate-downloadable-issuance",
@@ -3410,6 +4550,7 @@ function createApiRouter() {
       const serviceId = typeof body.serviceId === "string" ? body.serviceId.trim() : "";
       const applicationId = typeof body.applicationId === "string" ? body.applicationId.trim() : "";
       const applicationType = typeof body.applicationType === "string" ? body.applicationType.trim() : "";
+      let isReissue = body.isReissue === true;
       if (![
         "document_issued",
         "document_annulled",
@@ -3420,12 +4561,18 @@ function createApiRouter() {
         return;
       }
       if (!targetUid) {
-        res.json({ ok: true, toGrant: [], toReverse: [], skippedReasons: ["Sin cuenta destinataria asociada."] });
+        res.json({
+          ok: true,
+          toGrant: [],
+          toReverse: [],
+          skippedReasons: ["Sin cuenta destinataria asociada."]
+        });
         return;
       }
       let verifiedReferenceId = "";
       let verifiedFolio = "";
       let verifiedServiceId = serviceId;
+      let verifiedLinkedApplicationId = applicationId;
       if (triggerEventType === "document_issued" || triggerEventType === "document_annulled") {
         if (!documentId) {
           res.status(400).json({ error: "Falta el documentId del documento origen." });
@@ -3453,9 +4600,22 @@ function createApiRouter() {
           });
           return;
         }
+        const docRecipientUid = String(
+          docRecord.deliveredToUid || docRecord.ownerUid || ""
+        ).trim();
+        if (docRecipientUid && docRecipientUid !== targetUid) {
+          res.status(403).json({
+            error: "El titular destinatario no coincide con el documento oficial emitido en Firestore."
+          });
+          return;
+        }
         verifiedReferenceId = documentId;
         verifiedFolio = typeof docRecord.folio === "string" ? docRecord.folio : "";
         verifiedServiceId = typeof docRecord.serviceId === "string" ? docRecord.serviceId : serviceId;
+        verifiedLinkedApplicationId = typeof docRecord.linkedApplicationId === "string" ? docRecord.linkedApplicationId.trim() : applicationId;
+        if (docRecord.reissuedFromDocumentId) {
+          isReissue = true;
+        }
       } else {
         if (!applicationId) {
           res.status(400).json({ error: "Falta el applicationId de la resoluci\xF3n." });
@@ -3472,9 +4632,27 @@ function createApiRouter() {
           });
           return;
         }
+        if (triggerEventType === "citizenship_approved" && appRecord.type !== "citizenship") {
+          res.status(409).json({
+            error: "El evento de ciudadan\xEDa aprobada solo procede sobre solicitudes de ciudadan\xEDa aprobadas."
+          });
+          return;
+        }
+        const expectedAppUid = String(
+          appRecord.beneficiaryTargetUid || appRecord.applicantUid || ""
+        ).trim();
+        if (expectedAppUid && expectedAppUid !== targetUid) {
+          res.status(403).json({
+            error: "La cuenta beneficiaria no coincide con el titular de la solicitud aprobada."
+          });
+          return;
+        }
         verifiedReferenceId = applicationId;
+        if (!verifiedServiceId && typeof appRecord.serviceId === "string") {
+          verifiedServiceId = appRecord.serviceId.trim();
+        }
       }
-      const [allStatusesRes, userRaw, userAsgRes] = await Promise.all([
+      const [allStatusesRes, userRaw, userAsgRes, serviceRaw] = await Promise.all([
         listCollectionDocsViaRest("institutionalStatuses", req.rawBearerToken, 200),
         fetchFirestoreRestDoc("users", targetUid, req.rawBearerToken),
         runFirestoreQueryDocs(
@@ -3484,7 +4662,12 @@ function createApiRouter() {
           targetUid,
           req.rawBearerToken,
           200
-        )
+        ),
+        verifiedServiceId ? fetchFirestoreRestDoc(
+          "documentServices",
+          verifiedServiceId,
+          req.rawBearerToken
+        ) : Promise.resolve(null)
       ]);
       if (!allStatusesRes.ok || userAsgRes.error) {
         res.status(502).json({
@@ -3505,18 +4688,25 @@ function createApiRouter() {
       const account = userRaw;
       const userAssignments = userAsgRes.docs;
       const todayISO = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+      const serviceEffects = serviceRaw ? normalizeServiceInstitutionalEffects(
+        serviceRaw.institutionalEffects || void 0
+      ) : null;
       if (triggerEventType === "document_annulled") {
         const affected = userAssignments.filter(
           (asg) => asg.origin === "automatic" && asg.triggerReferenceId === verifiedReferenceId && resolveAssignmentEffectiveLifecycle(asg, todayISO) === "active"
         );
         const toReverse = affected.map((asg) => {
           const stDef = allStatuses.find((s) => s.statusId === asg.statusId);
-          const ruleBehavior = stDef?.automaticRule?.onEventReversed || "keep_history_and_revoke";
+          const ruleBehavior = resolveEffectiveReversalPolicy(serviceEffects, stDef);
+          const hasOtherActiveSource = userAssignments.some(
+            (other) => other.assignmentId !== asg.assignmentId && other.statusId === asg.statusId && resolveAssignmentEffectiveLifecycle(other, todayISO) === "active"
+          );
           return {
             assignmentId: asg.assignmentId,
             statusId: asg.statusId,
             statusName: asg.statusNameSnapshot,
-            behavior: ruleBehavior
+            behavior: ruleBehavior,
+            hasOtherActiveSource
           };
         });
         res.json({ ok: true, toGrant: [], toReverse, skippedReasons: [] });
@@ -3532,17 +4722,95 @@ function createApiRouter() {
           ...account.institutionalStatusId ? [account.institutionalStatusId] : []
         ])
       );
-      const toGrant = [];
       const skippedReasons = [];
+      const candidateMap = /* @__PURE__ */ new Map();
       const eventKind = triggerEventType;
       for (const st of allStatuses) {
-        if (!matchesAutomaticStatusRule(st, {
+        if (matchesAutomaticStatusRule(st, {
           eventType: eventKind,
           serviceId: verifiedServiceId,
           applicationType
         })) {
-          continue;
+          candidateMap.set(st.statusId, {
+            status: st,
+            source: "status_rule"
+          });
         }
+      }
+      if (serviceRaw && serviceEffects && serviceEffects.mode === "grant_statuses") {
+        const effectStatusIds = serviceEffectMatchesTriggerEvent(
+          { institutionalEffects: serviceEffects },
+          eventKind
+        );
+        if (effectStatusIds.length > 0) {
+          let serviceEffectAllowed = true;
+          if (isReissue && !serviceEffects.allowOnReissue) {
+            serviceEffectAllowed = false;
+            skippedReasons.push(
+              `Efectos de servicio "${String(serviceRaw.name || verifiedServiceId)}": omitidos por pol\xEDtica de no repetir concesiones al reexpedir.`
+            );
+          }
+          if (serviceEffectAllowed && serviceEffects.requiresPriorApproval && eventKind === "document_issued") {
+            if (!verifiedLinkedApplicationId) {
+              serviceEffectAllowed = false;
+              skippedReasons.push(
+                `Efectos de servicio "${String(serviceRaw.name || verifiedServiceId)}": requiere solicitud aprobada previa.`
+              );
+            } else {
+              const linkedApp = await fetchFirestoreRestDoc(
+                "applications",
+                verifiedLinkedApplicationId,
+                req.rawBearerToken
+              );
+              if (!linkedApp || linkedApp.status !== "approved") {
+                serviceEffectAllowed = false;
+                skippedReasons.push(
+                  `Efectos de servicio "${String(serviceRaw.name || verifiedServiceId)}": la solicitud vinculada no figura aprobada.`
+                );
+              }
+            }
+          }
+          if (serviceEffectAllowed && !adminAuth.isRootAdmin) {
+            const catRestricted = serviceEffects.allowedGrantApproverCategories.length > 0 && (adminAuth.adminCategory === "none" || !serviceEffects.allowedGrantApproverCategories.includes(
+              adminAuth.adminCategory
+            ));
+            const uidRestricted = serviceEffects.allowedGrantApproverAdminUids.length > 0 && !serviceEffects.allowedGrantApproverAdminUids.includes(
+              req.authUser.uid
+            );
+            if (catRestricted || uidRestricted) {
+              serviceEffectAllowed = false;
+              skippedReasons.push(
+                `Efectos de servicio "${String(serviceRaw.name || verifiedServiceId)}": el operador actual no est\xE1 autorizado para aprobar la concesi\xF3n de estados configurada.`
+              );
+            }
+          }
+          if (serviceEffectAllowed) {
+            for (const effStatusId of effectStatusIds) {
+              const stDef = allStatuses.find((s) => s.statusId === effStatusId);
+              if (!stDef) {
+                skippedReasons.push(
+                  `Estado "${effStatusId}" referenciado en el servicio ya no existe en el cat\xE1logo.`
+                );
+                continue;
+              }
+              if (!stDef.isActive) {
+                skippedReasons.push(
+                  `${stDef.name}: la condici\xF3n est\xE1 inhabilitada en Estados Institucionales.`
+                );
+                continue;
+              }
+              if (!candidateMap.has(stDef.statusId)) {
+                candidateMap.set(stDef.statusId, {
+                  status: stDef,
+                  source: "service_effect"
+                });
+              }
+            }
+          }
+        }
+      }
+      const toGrant = [];
+      for (const { status: st, source } of candidateMap.values()) {
         const dedupeKey = `${targetUid}:${st.statusId}:${eventKind}:${verifiedReferenceId}`;
         const duplicateEvent = userAssignments.some(
           (asg) => asg.eventDedupeKey === dedupeKey
@@ -3551,12 +4819,22 @@ function createApiRouter() {
           skippedReasons.push(`${st.name}: evento ya procesado previamente.`);
           continue;
         }
+        if (eventKind === "document_issued" && verifiedLinkedApplicationId && userAssignments.some(
+          (asg) => asg.statusId === st.statusId && asg.triggerReferenceId === verifiedLinkedApplicationId
+        )) {
+          skippedReasons.push(
+            `${st.name}: ya concedido previamente al aprobarse la solicitud vinculada (${verifiedLinkedApplicationId}).`
+          );
+          continue;
+        }
         const preventDup = st.automaticRule?.preventDuplicates !== false;
         const alreadyActive = userAssignments.some(
           (asg) => asg.statusId === st.statusId && resolveAssignmentEffectiveLifecycle(asg, todayISO) === "active"
         );
         if (preventDup && alreadyActive) {
-          skippedReasons.push(`${st.name}: la cuenta ya posee esta condici\xF3n vigente.`);
+          skippedReasons.push(
+            `${st.name}: la cuenta ya posee esta condici\xF3n vigente.`
+          );
           continue;
         }
         const elig = evaluateStatusAccessConditions(st, account, activeIdsForUser);
@@ -3570,19 +4848,19 @@ function createApiRouter() {
           st.defaultValidityDays
         );
         const sections = Array.isArray(st.grantsInstitutionalSections) ? st.grantsInstitutionalSections : [];
-        const grantsCitizenTier = Array.isArray(st.grantsMemberDocTiers) && st.grantsMemberDocTiers.includes("citizen");
         toGrant.push({
           statusId: st.statusId,
           statusCode: st.code,
           statusName: st.name,
           grantsSections: sections,
-          grantsCitizenTier,
+          grantsCitizenTier: false,
           validFromISO: todayISO,
           validUntilISO,
           eventDedupeKey: dedupeKey,
           triggerReferenceId: verifiedReferenceId,
           triggerDocumentFolio: verifiedFolio,
-          triggerServiceId: verifiedServiceId
+          triggerServiceId: verifiedServiceId,
+          triggerSource: source
         });
       }
       res.json({ ok: true, toGrant, toReverse: [], skippedReasons });
@@ -3667,6 +4945,73 @@ function createApiRouter() {
       res.json({ ok: true, eligible: true });
     }
   );
+  async function verifyDocumentNumberGlobalAvailability(input) {
+    const check = validateDocumentNumberString(input.documentNumber);
+    if (!check.valid) {
+      return {
+        available: false,
+        reason: check.reason
+      };
+    }
+    const clean = check.normalized;
+    const lookupKey = buildDocumentNumberLookupKey(clean);
+    if (!lookupKey) {
+      return {
+        available: false,
+        reason: "N\xFAmero de documento inv\xE1lido para registro de verificaci\xF3n."
+      };
+    }
+    const verifCheck = await checkFirestoreDocExists(
+      "documentVerificationNumbers",
+      lookupKey,
+      input.rawBearerToken
+    );
+    if (verifCheck.error) {
+      return {
+        available: false,
+        httpError: `No se pudo comprobar el \xEDndice de n\xFAmeros de documento para ${clean}: ${verifCheck.error}`
+      };
+    }
+    if (verifCheck.exists) {
+      return {
+        available: false,
+        reason: `El n\xFAmero de documento "${clean}" ya pertenece a un documento emitido registrado.`
+      };
+    }
+    const docsCheck = await runFirestoreEqualityQuery(
+      "documents",
+      "documentNumber",
+      clean,
+      input.rawBearerToken,
+      2
+    );
+    if (docsCheck.error) {
+      return {
+        available: false,
+        httpError: `No se pudo verificar disponibilidad del n\xFAmero de documento ${clean}: ${docsCheck.error}`
+      };
+    }
+    if (docsCheck.count > 0) {
+      let sameDocOnly = false;
+      if (input.excludeDocId && docsCheck.count === 1) {
+        const ownDoc = await fetchFirestoreRestDoc(
+          "documents",
+          input.excludeDocId,
+          input.rawBearerToken
+        );
+        if (ownDoc && ownDoc.documentNumber === clean) {
+          sameDocOnly = true;
+        }
+      }
+      if (!sameDocOnly) {
+        return {
+          available: false,
+          reason: `El n\xFAmero de documento "${clean}" ya est\xE1 asignado a otro documento emitido.`
+        };
+      }
+    }
+    return { available: true };
+  }
   async function verifyFolioGlobalAvailability(input) {
     const clean = input.folio.trim();
     if (!/^[a-zA-Z0-9_-]{3,64}$/.test(clean)) {

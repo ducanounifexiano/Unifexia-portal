@@ -389,6 +389,7 @@ export function PublicShell({ sectionId, queryParams, onNavigate }: PublicShellP
             <VerificationSection
               pageConfig={pageConfigs[buildPageLocationKey('verificar', '')] || null}
               initialFolio={queryParams.get('folio') || ''}
+              initialDocumentNumber={queryParams.get('numero') || ''}
               initialCode={queryParams.get('codigo') || ''}
               onNavigate={onNavigate}
             />

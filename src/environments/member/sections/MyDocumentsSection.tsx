@@ -8,6 +8,10 @@ import {
   formatDocumentCategoryLabel,
   matchesDocumentAccessTierToSection,
 } from '../../../lib/documentLabels';
+import {
+  getServerTodayIsoInTimezone,
+  isDocumentExpiredByDate,
+} from '../../../lib/documentUtils/documentFormats';
 import type {
   DocumentRecord,
   InstitutionalMemberSectionKey,
@@ -129,25 +133,57 @@ export function MyDocumentsSection({
           {filteredDocs.map((docItem) => {
             const showQr = expandedQrId === docItem.documentId;
             const showRendered = expandedDocId === docItem.documentId;
+            const todayIso = getServerTodayIsoInTimezone();
+            const isExpired =
+              docItem.status === 'active' &&
+              isDocumentExpiredByDate(docItem.expiresAtISO, todayIso);
+            const identParts = [
+              docItem.folio ? `Folio ${docItem.folio}` : '',
+              docItem.documentNumber ? `N° ${docItem.documentNumber}` : '',
+            ].filter(Boolean);
             return (
               <article key={docItem.documentId} className="p-4 sm:p-6 space-y-4">
                 <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4">
                   <div className="space-y-1.5 min-w-0">
                     <div className="flex flex-wrap items-center gap-2 text-xs text-ink-muted">
-                      <span className="font-mono text-ink break-all">{docItem.folio}</span>
-                      <span aria-hidden="true">·</span>
+                      {identParts.length > 0 && (
+                        <>
+                          <span className="font-mono text-ink break-all">
+                            {identParts.join(' · ')}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                        </>
+                      )}
                       <span>{formatDocumentCategoryLabel(docItem.category)}</span>
                       <span aria-hidden="true">·</span>
-                      <span>{docItem.issueDate}</span>
+                      <span>
+                        Emisión: {docItem.formattedIssueDate || docItem.issueDate}
+                      </span>
+                      {(docItem.expiresAtISO || docItem.validitySummary) && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            {docItem.expiresAtISO
+                              ? `Vence: ${docItem.formattedExpirationDate || docItem.expiresAtISO}`
+                              : docItem.validitySummary}
+                          </span>
+                        </>
+                      )}
                       <span aria-hidden="true">·</span>
                       <span
                         className={
-                          docItem.status === 'active'
-                            ? 'text-accent font-medium'
-                            : 'text-danger font-medium'
+                          docItem.status === 'revoked'
+                            ? 'text-danger font-medium'
+                            : isExpired
+                              ? 'text-amber-700 font-medium'
+                              : 'text-accent font-medium'
                         }
                       >
-                        {docItem.status === 'active' ? 'Vigente / Verificable' : 'Anulado / Revocado'}
+                        {docItem.status === 'revoked'
+                          ? 'Anulado / Revocado'
+                          : isExpired
+                            ? 'Vigencia expirada'
+                            : 'Vigente / Verificable'}
                       </span>
                     </div>
                     <h3 className="font-serif text-2xl font-semibold text-ink">
@@ -207,8 +243,12 @@ export function MyDocumentsSection({
                     <DocumentSnapshotRenderer
                       snapshot={docItem.renderedSnapshot}
                       folio={docItem.folio}
+                      documentNumber={docItem.documentNumber}
                       verificationCode={docItem.verificationCode}
                       title={docItem.title}
+                      expiresAtISO={docItem.expiresAtISO}
+                      validitySummary={docItem.validitySummary}
+                      formattedExpirationDate={docItem.formattedExpirationDate}
                       showActionToolbar
                     />
                   </div>
@@ -218,9 +258,16 @@ export function MyDocumentsSection({
                   <div className="border-t border-hairline pt-4 flex flex-col sm:flex-row sm:items-center gap-5">
                     <QrVerificationPreview
                       folio={docItem.folio}
+                      documentNumber={docItem.documentNumber}
                       verificationCode={docItem.verificationCode}
                     />
                     <div className="space-y-2 text-xs text-ink-muted">
+                      {docItem.documentNumber && (
+                        <p>
+                          Número de documento:{' '}
+                          <span className="font-mono text-ink">{docItem.documentNumber}</span>
+                        </p>
+                      )}
                       <p>
                         Código de verificación:{' '}
                         <span className="font-mono text-ink">{docItem.verificationCode}</span>
@@ -230,11 +277,27 @@ export function MyDocumentsSection({
                       </p>
                       <button
                         type="button"
-                        onClick={() =>
+                        onClick={() => {
+                          const params: string[] = [];
+                          if (docItem.folio) {
+                            params.push(`folio=${encodeURIComponent(docItem.folio)}`);
+                          }
+                          if (docItem.documentNumber) {
+                            params.push(
+                              `numero=${encodeURIComponent(docItem.documentNumber)}`,
+                            );
+                          }
+                          if (docItem.verificationCode) {
+                            params.push(
+                              `codigo=${encodeURIComponent(docItem.verificationCode)}`,
+                            );
+                          }
                           onNavigate(
-                            `/verificar?folio=${encodeURIComponent(docItem.folio)}&codigo=${encodeURIComponent(docItem.verificationCode)}`,
-                          )
-                        }
+                            params.length > 0
+                              ? `/verificar?${params.join('&')}`
+                              : '/verificar',
+                          );
+                        }}
                         className="text-accent font-medium hover:underline"
                       >
                         Abrir página pública de verificación

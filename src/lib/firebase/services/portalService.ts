@@ -10,6 +10,7 @@ import { db } from '../config';
 import { handleFirestoreError, OperationType } from '../errorHandler';
 import { isCommunicationPublicPortalVisible } from '../../communicationsLogic';
 import { normalizeVerificationCodeId } from '../../documentLabels';
+import { buildDocumentNumberLookupKey } from '../../documentUtils/documentFormats';
 import { isVerificationServiceRecord } from '../../institutionalServicesCatalog';
 import {
   isNewsArticlePubliclyVisible,
@@ -263,125 +264,178 @@ export type DocumentVerificationMatchResult =
   | { outcome: 'code_mismatch'; record: DocumentVerificationRecord }
   | { outcome: 'matched'; record: DocumentVerificationRecord };
 
-const SAFE_LOOKUP_ID_PATTERN = /^[a-zA-Z0-9_-]{3,64}$/;
+const SAFE_LOOKUP_ID_PATTERN = /^[a-zA-Z0-9_-]{2,80}$/;
+
+function recordsMatchIdentifiers(
+  record: DocumentVerificationRecord,
+  expected: { folio?: string; documentNumber?: string; verificationCode?: string },
+): boolean {
+  if (
+    expected.folio &&
+    record.folio.trim().toUpperCase() !== expected.folio.trim().toUpperCase()
+  ) {
+    return false;
+  }
+  if (
+    expected.documentNumber &&
+    (record.documentNumber || '').replace(/\s+/g, ' ').trim().toUpperCase() !==
+      expected.documentNumber.replace(/\s+/g, ' ').trim().toUpperCase()
+  ) {
+    return false;
+  }
+  if (
+    expected.verificationCode &&
+    record.verificationCode.trim().toUpperCase() !==
+      normalizeVerificationCodeId(expected.verificationCode)
+  ) {
+    return false;
+  }
+  return true;
+}
 
 export async function verifyDocumentByIdentifier(input: {
   folio?: string;
+  documentNumber?: string;
   verificationCode?: string;
 }): Promise<DocumentVerificationMatchResult> {
   const cleanFolio = (input.folio || '').trim();
+  const cleanDocNumber = (input.documentNumber || '').replace(/\s+/g, ' ').trim();
   const cleanCode = (input.verificationCode || '').trim().toUpperCase();
 
-  if (!cleanFolio && !cleanCode) {
+  if (!cleanFolio && !cleanDocNumber && !cleanCode) {
     return { outcome: 'not_found' };
   }
 
-  // Solo folio (también acepta un código pegado directamente en el primer campo)
-  if (cleanFolio && !cleanCode) {
-    if (!SAFE_LOOKUP_ID_PATTERN.test(cleanFolio)) {
-      return { outcome: 'not_found' };
+  // Búsqueda con un solo identificador en folio (puede contener folio, número de documento o código)
+  if (cleanFolio && !cleanDocNumber && !cleanCode) {
+    if (SAFE_LOOKUP_ID_PATTERN.test(cleanFolio)) {
+      const folioPath = `documentVerifications/${cleanFolio}`;
+      try {
+        const folioSnap = await getDoc(doc(db, 'documentVerifications', cleanFolio));
+        if (folioSnap.exists()) {
+          return {
+            outcome: 'matched',
+            record: normalizeVerificationBrand(
+              folioSnap.data() as DocumentVerificationRecord,
+            ),
+          };
+        }
+      } catch (error) {
+        handleFirestoreError(error, OperationType.GET, folioPath);
+      }
     }
-    const folioPath = `documentVerifications/${cleanFolio}`;
-    let folioSnap;
-    try {
-      folioSnap = await getDoc(doc(db, 'documentVerifications', cleanFolio));
-    } catch (error) {
-      handleFirestoreError(error, OperationType.GET, folioPath);
-    }
-    if (folioSnap.exists()) {
-      return {
-        outcome: 'matched',
-        record: normalizeVerificationBrand(
-          folioSnap.data() as DocumentVerificationRecord,
-        ),
-      };
+
+    const docNumKey = buildDocumentNumberLookupKey(cleanFolio);
+    if (docNumKey && SAFE_LOOKUP_ID_PATTERN.test(docNumKey)) {
+      const numPath = `documentVerificationNumbers/${docNumKey}`;
+      try {
+        const numSnap = await getDoc(doc(db, 'documentVerificationNumbers', docNumKey));
+        if (numSnap.exists()) {
+          return {
+            outcome: 'matched',
+            record: normalizeVerificationBrand(
+              numSnap.data() as DocumentVerificationRecord,
+            ),
+          };
+        }
+      } catch (error) {
+        handleFirestoreError(error, OperationType.GET, numPath);
+      }
     }
 
     const codeKey = normalizeVerificationCodeId(cleanFolio);
-    if (!SAFE_LOOKUP_ID_PATTERN.test(codeKey)) {
-      return { outcome: 'not_found' };
-    }
-    const codePath = `documentVerificationCodes/${codeKey}`;
-    try {
-      const codeSnap = await getDoc(doc(db, 'documentVerificationCodes', codeKey));
-      if (codeSnap.exists()) {
-        return {
-          outcome: 'matched',
-          record: normalizeVerificationBrand(
-            codeSnap.data() as DocumentVerificationRecord,
-          ),
-        };
+    if (SAFE_LOOKUP_ID_PATTERN.test(codeKey)) {
+      const codePath = `documentVerificationCodes/${codeKey}`;
+      try {
+        const codeSnap = await getDoc(doc(db, 'documentVerificationCodes', codeKey));
+        if (codeSnap.exists()) {
+          return {
+            outcome: 'matched',
+            record: normalizeVerificationBrand(
+              codeSnap.data() as DocumentVerificationRecord,
+            ),
+          };
+        }
+      } catch (error) {
+        handleFirestoreError(error, OperationType.GET, codePath);
       }
-      return { outcome: 'not_found' };
-    } catch (error) {
-      handleFirestoreError(error, OperationType.GET, codePath);
+    }
+
+    return { outcome: 'not_found' };
+  }
+
+  const foundRecords: DocumentVerificationRecord[] = [];
+
+  if (cleanFolio) {
+    if (SAFE_LOOKUP_ID_PATTERN.test(cleanFolio)) {
+      const folioPath = `documentVerifications/${cleanFolio}`;
+      try {
+        const folioSnap = await getDoc(doc(db, 'documentVerifications', cleanFolio));
+        if (folioSnap.exists()) {
+          foundRecords.push(
+            normalizeVerificationBrand(folioSnap.data() as DocumentVerificationRecord),
+          );
+        }
+      } catch (error) {
+        handleFirestoreError(error, OperationType.GET, folioPath);
+      }
     }
   }
 
-  // Solo código único de verificación
-  if (!cleanFolio && cleanCode) {
+  if (cleanDocNumber) {
+    const docNumKey = buildDocumentNumberLookupKey(cleanDocNumber);
+    if (docNumKey && SAFE_LOOKUP_ID_PATTERN.test(docNumKey)) {
+      const numPath = `documentVerificationNumbers/${docNumKey}`;
+      try {
+        const numSnap = await getDoc(doc(db, 'documentVerificationNumbers', docNumKey));
+        if (numSnap.exists()) {
+          foundRecords.push(
+            normalizeVerificationBrand(numSnap.data() as DocumentVerificationRecord),
+          );
+        }
+      } catch (error) {
+        handleFirestoreError(error, OperationType.GET, numPath);
+      }
+    }
+  }
+
+  if (cleanCode) {
     const codeKey = normalizeVerificationCodeId(cleanCode);
-    if (!SAFE_LOOKUP_ID_PATTERN.test(codeKey)) {
-      return { outcome: 'not_found' };
-    }
-    const codePath = `documentVerificationCodes/${codeKey}`;
-    try {
-      const codeSnap = await getDoc(doc(db, 'documentVerificationCodes', codeKey));
-      if (!codeSnap.exists()) {
-        return { outcome: 'not_found' };
+    if (SAFE_LOOKUP_ID_PATTERN.test(codeKey)) {
+      const codePath = `documentVerificationCodes/${codeKey}`;
+      try {
+        const codeSnap = await getDoc(doc(db, 'documentVerificationCodes', codeKey));
+        if (codeSnap.exists()) {
+          foundRecords.push(
+            normalizeVerificationBrand(codeSnap.data() as DocumentVerificationRecord),
+          );
+        }
+      } catch (error) {
+        handleFirestoreError(error, OperationType.GET, codePath);
       }
-      return {
-        outcome: 'matched',
-        record: normalizeVerificationBrand(
-          codeSnap.data() as DocumentVerificationRecord,
-        ),
-      };
-    } catch (error) {
-      handleFirestoreError(error, OperationType.GET, codePath);
     }
   }
 
-  // Ambos proporcionados: validación cruzada estricta
-  if (!SAFE_LOOKUP_ID_PATTERN.test(cleanFolio)) {
+  if (foundRecords.length === 0) {
     return { outcome: 'not_found' };
-  }
-  const codeKey = normalizeVerificationCodeId(cleanCode);
-  const folioPath = `documentVerifications/${cleanFolio}`;
-  let folioSnap;
-  try {
-    folioSnap = await getDoc(doc(db, 'documentVerifications', cleanFolio));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, folioPath);
   }
 
-  if (folioSnap.exists()) {
-    const record = normalizeVerificationBrand(
-      folioSnap.data() as DocumentVerificationRecord,
-    );
-    if (record.verificationCode.trim().toUpperCase() === codeKey) {
-      return { outcome: 'matched', record };
-    }
-    return { outcome: 'code_mismatch', record };
+  const primaryRecord = foundRecords[0];
+  const allSameDoc = foundRecords.every(
+    (rec) => rec.documentId === primaryRecord.documentId,
+  );
+  if (
+    !allSameDoc ||
+    !recordsMatchIdentifiers(primaryRecord, {
+      folio: cleanFolio || undefined,
+      documentNumber: cleanDocNumber || undefined,
+      verificationCode: cleanCode || undefined,
+    })
+  ) {
+    return { outcome: 'code_mismatch', record: primaryRecord };
   }
 
-  if (!SAFE_LOOKUP_ID_PATTERN.test(codeKey)) {
-    return { outcome: 'not_found' };
-  }
-  const codePath = `documentVerificationCodes/${codeKey}`;
-  try {
-    const codeSnap = await getDoc(doc(db, 'documentVerificationCodes', codeKey));
-    if (codeSnap.exists()) {
-      return {
-        outcome: 'code_mismatch',
-        record: normalizeVerificationBrand(
-          codeSnap.data() as DocumentVerificationRecord,
-        ),
-      };
-    }
-    return { outcome: 'not_found' };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, codePath);
-  }
+  return { outcome: 'matched', record: primaryRecord };
 }
 
 export async function verifyDocumentByFolio(
