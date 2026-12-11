@@ -1,9 +1,19 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlignHorizontalJustifyCenter,
+  AlignHorizontalJustifyEnd,
+  AlignHorizontalJustifyStart,
+  AlignVerticalJustifyCenter,
+  AlignVerticalJustifyEnd,
+  AlignVerticalJustifyStart,
   ArrowDown,
+  ArrowLeft,
+  ArrowRight,
   ArrowUp,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   CopyPlus,
   Eye,
   FileCode2,
@@ -11,6 +21,7 @@ import {
   Layers,
   LayoutTemplate,
   Lock,
+  Move,
   Plus,
   RotateCcw,
   Save,
@@ -37,6 +48,21 @@ import {
   serviceUsesDocumentNumber,
   serviceUsesFolio,
 } from '../../lib/documentUtils/documentFormats';
+import {
+  NUDGE_PRECISION_OPTIONS,
+  alignElementHorizontally,
+  alignElementVertically,
+  detectActiveElementAlignments,
+  getElementPositionBounds,
+  nudgeElementPosition,
+  resolveDesignerArrowNudgeDirection,
+  setElementDimensionWithinPage,
+  setManualElementCoordinate,
+  type HorizontalElementAlignment,
+  type NudgeDirection,
+  type NudgePrecisionStep,
+  type VerticalElementAlignment,
+} from '../../lib/documentUtils/templatePositioning';
 import { uploadProtectedFile } from '../../lib/firebase/storage';
 import { generateSafeId } from '../../lib/validation/schemas';
 import type {
@@ -140,6 +166,8 @@ export function DocumentTemplateDesigner({
 
   const [versionNote, setVersionNote] = useState('');
   const [showVersionHistory, setShowVersionHistory] = useState(false);
+  const [nudgeStep, setNudgeStep] = useState<NudgePrecisionStep>(0.5);
+  const [showAdvancedPositioning, setShowAdvancedPositioning] = useState(false);
   const [variableClickTarget, setVariableClickTarget] = useState<'insert_text' | 'new_block'>(
     'insert_text',
   );
@@ -153,6 +181,20 @@ export function DocumentTemplateDesigner({
   );
   const isTextOrVariableSelected = Boolean(
     selectedElement && (selectedElement.kind === 'text' || selectedElement.kind === 'variable'),
+  );
+  const activeElementAlignments = useMemo(
+    () =>
+      selectedElement
+        ? detectActiveElementAlignments(selectedElement)
+        : { horizontal: null, vertical: null },
+    [selectedElement],
+  );
+  const selectedElementBounds = useMemo(
+    () =>
+      selectedElement
+        ? getElementPositionBounds(selectedElement.width, selectedElement.height)
+        : { maxX: 100, maxY: 100 },
+    [selectedElement],
   );
 
   const usesFolio = !includeFormVariables || serviceUsesFolio(identificationMode);
@@ -313,17 +355,107 @@ export function DocumentTemplateDesigner({
     }
   };
 
-  const updateTemplateElement = (
-    elementId: string,
-    patch: Partial<DocumentTemplateElement>,
-  ) => {
-    if (!activePage || readOnly) return;
-    updateActivePage({
-      elements: activePage.elements.map((el) =>
-        el.elementId === elementId ? { ...el, ...patch } : el,
-      ),
-    });
+  const updateTemplateElement = useCallback(
+    (
+      elementId: string,
+      patch: Partial<DocumentTemplateElement>,
+    ) => {
+      if (!activePage || readOnly) return;
+      const nextPages = pages.map((p) =>
+        p.pageId === activePage.pageId
+          ? {
+              ...p,
+              elements: p.elements.map((el) =>
+                el.elementId === elementId ? { ...el, ...patch } : el,
+              ),
+            }
+          : p,
+      );
+      const first = nextPages[0];
+      onChangeTemplateConfig({
+        ...templateConfig,
+        pages: nextPages,
+        elements: first?.elements || [],
+        pageSize: first?.preset || templateConfig.pageSize,
+        pageOrientation: first?.pageOrientation || templateConfig.pageOrientation,
+        widthMm: first?.widthMm || templateConfig.widthMm,
+        heightMm: first?.heightMm || templateConfig.heightMm,
+        marginMm: first?.marginMm ?? templateConfig.marginMm,
+        backgroundColor: first?.backgroundColor || templateConfig.backgroundColor,
+        backgroundUrl: first?.backgroundUrl ?? templateConfig.backgroundUrl,
+        backgroundFit: first?.backgroundFit || templateConfig.backgroundFit,
+      });
+    },
+    [activePage, onChangeTemplateConfig, pages, readOnly, templateConfig],
+  );
+
+  const handleAlignSelectedHorizontally = useCallback(
+    (alignment: HorizontalElementAlignment) => {
+      if (!selectedElement || selectedElement.locked || readOnly) return;
+      const coords = alignElementHorizontally(selectedElement, alignment);
+      updateTemplateElement(selectedElement.elementId, coords);
+    },
+    [readOnly, selectedElement, updateTemplateElement],
+  );
+
+  const handleAlignSelectedVertically = useCallback(
+    (alignment: VerticalElementAlignment) => {
+      if (!selectedElement || selectedElement.locked || readOnly) return;
+      const coords = alignElementVertically(selectedElement, alignment);
+      updateTemplateElement(selectedElement.elementId, coords);
+    },
+    [readOnly, selectedElement, updateTemplateElement],
+  );
+
+  const handleNudgeSelectedElement = useCallback(
+    (direction: NudgeDirection) => {
+      if (!selectedElement || selectedElement.locked || readOnly) return;
+      const coords = nudgeElementPosition(selectedElement, direction, nudgeStep);
+      updateTemplateElement(selectedElement.elementId, coords);
+    },
+    [nudgeStep, readOnly, selectedElement, updateTemplateElement],
+  );
+
+  const keyboardNudgeRef = useRef<{
+    enabled: boolean;
+    onNudge: (direction: NudgeDirection) => void;
+  }>({
+    enabled: false,
+    onNudge: () => undefined,
+  });
+
+  keyboardNudgeRef.current = {
+    enabled: Boolean(
+      !readOnly &&
+        designerViewMode === 'editor' &&
+        selectedElement &&
+        !selectedElement.locked,
+    ),
+    onNudge: handleNudgeSelectedElement,
   };
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (!keyboardNudgeRef.current.enabled) return;
+      const direction = resolveDesignerArrowNudgeDirection({
+        key: event.key,
+        ctrlKey: event.ctrlKey,
+        metaKey: event.metaKey,
+        altKey: event.altKey,
+        target: event.target as {
+          tagName?: string;
+          isContentEditable?: boolean;
+          closest?: (selector: string) => unknown;
+        } | null,
+      });
+      if (!direction) return;
+      event.preventDefault();
+      keyboardNudgeRef.current.onNudge(direction);
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, []);
 
   const insertVariableIntoSelectedText = (token: string) => {
     if (!selectedElement || readOnly) return;
@@ -1469,8 +1601,11 @@ export function DocumentTemplateDesigner({
                                 className="w-full min-h-[34px] px-2 py-1 border border-hairline rounded-sm bg-canvas"
                               />
                             </label>
-                            <label className="space-y-1">
-                              <span>Alineación</span>
+                            <label
+                              className="space-y-1"
+                              title="Organiza el texto dentro de la caja del elemento; no mueve la posición del bloque en la página"
+                            >
+                              <span>Alineación del texto</span>
                               <select
                                 value={selectedElement.align || 'left'}
                                 onChange={(e) =>
@@ -1784,40 +1919,406 @@ export function DocumentTemplateDesigner({
                         );
                       })()}
 
-                      <div className="space-y-1.5 border-t border-hairline pt-3">
-                        <div className="font-semibold text-navy-deep">
-                          Posicionamiento y dimensiones (%)
+                      <div className="space-y-3 border-t border-hairline pt-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="font-semibold text-navy-deep">
+                            Posición del elemento en la página
+                          </div>
+                          {selectedElement.locked ? (
+                            <span className="text-[11px] font-semibold text-amber-800">
+                              Posición bloqueada
+                            </span>
+                          ) : (
+                            (activeElementAlignments.horizontal ||
+                              activeElementAlignments.vertical) && (
+                              <span className="text-[11px] font-medium text-sovereign-blue">
+                                {[
+                                  activeElementAlignments.horizontal === 'left'
+                                    ? 'Izquierda'
+                                    : activeElementAlignments.horizontal === 'center'
+                                      ? 'Centro H'
+                                      : activeElementAlignments.horizontal === 'right'
+                                        ? 'Derecha'
+                                        : '',
+                                  activeElementAlignments.vertical === 'top'
+                                    ? 'Arriba'
+                                    : activeElementAlignments.vertical === 'middle'
+                                      ? 'Centro V'
+                                      : activeElementAlignments.vertical === 'bottom'
+                                        ? 'Abajo'
+                                        : '',
+                                ]
+                                  .filter(Boolean)
+                                  .join(' · ')}
+                              </span>
+                            )
+                          )}
                         </div>
-                        <div className="grid grid-cols-5 gap-2">
-                          {(
-                            [
-                              { k: 'x', label: 'X %', min: 0, max: 100, step: 0.5 },
-                              { k: 'y', label: 'Y %', min: 0, max: 100, step: 0.5 },
-                              { k: 'width', label: 'Ancho %', min: 4, max: 100, step: 0.5 },
-                              { k: 'height', label: 'Alto %', min: 3, max: 100, step: 0.5 },
-                              { k: 'zIndex', label: 'Capa Z', min: 1, max: 40, step: 1 },
-                            ] as const
-                          ).map((dim) => (
-                            <label key={dim.k} className="space-y-1">
-                              <span>{dim.label}</span>
-                              <input
-                                type="number"
-                                step={dim.step}
-                                min={dim.min}
-                                max={dim.max}
-                                value={
-                                  selectedElement[dim.k] ??
-                                  (dim.k === 'zIndex' ? 2 : 0)
-                                }
-                                onChange={(e) =>
-                                  updateTemplateElement(selectedElement.elementId, {
-                                    [dim.k]: Number(e.target.value),
-                                  })
-                                }
-                                className="w-full min-h-[34px] px-1.5 py-1 border border-hairline rounded-sm bg-canvas font-mono"
-                              />
-                            </label>
-                          ))}
+
+                        <div className="space-y-1.5">
+                          <span className="text-[11px] font-semibold text-ink-muted block">
+                            Alineación horizontal
+                          </span>
+                          <div className="grid grid-cols-3 gap-1.5">
+                            {(
+                              [
+                                {
+                                  value: 'left',
+                                  label: 'Izquierda',
+                                  Icon: AlignHorizontalJustifyStart,
+                                },
+                                {
+                                  value: 'center',
+                                  label: 'Centro',
+                                  Icon: AlignHorizontalJustifyCenter,
+                                },
+                                {
+                                  value: 'right',
+                                  label: 'Derecha',
+                                  Icon: AlignHorizontalJustifyEnd,
+                                },
+                              ] as const
+                            ).map(({ value, label, Icon }) => {
+                              const isActive =
+                                activeElementAlignments.horizontal === value;
+                              return (
+                                <button
+                                  key={value}
+                                  type="button"
+                                  disabled={Boolean(selectedElement.locked)}
+                                  aria-pressed={isActive}
+                                  onClick={() => handleAlignSelectedHorizontally(value)}
+                                  className={`min-h-[34px] inline-flex items-center justify-center gap-1.5 px-2 py-1.5 border rounded-sm font-semibold transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                                    isActive
+                                      ? 'bg-sovereign-blue border-sovereign-blue text-white'
+                                      : 'bg-canvas border-hairline text-navy-deep hover:bg-white'
+                                  }`}
+                                >
+                                  <Icon className="w-3.5 h-3.5 shrink-0" />
+                                  <span>{label}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <div className="space-y-1.5">
+                          <span className="text-[11px] font-semibold text-ink-muted block">
+                            Alineación vertical
+                          </span>
+                          <div className="grid grid-cols-3 gap-1.5">
+                            {(
+                              [
+                                {
+                                  value: 'top',
+                                  label: 'Arriba',
+                                  Icon: AlignVerticalJustifyStart,
+                                },
+                                {
+                                  value: 'middle',
+                                  label: 'Centro',
+                                  Icon: AlignVerticalJustifyCenter,
+                                },
+                                {
+                                  value: 'bottom',
+                                  label: 'Abajo',
+                                  Icon: AlignVerticalJustifyEnd,
+                                },
+                              ] as const
+                            ).map(({ value, label, Icon }) => {
+                              const isActive =
+                                activeElementAlignments.vertical === value;
+                              return (
+                                <button
+                                  key={value}
+                                  type="button"
+                                  disabled={Boolean(selectedElement.locked)}
+                                  aria-pressed={isActive}
+                                  onClick={() => handleAlignSelectedVertically(value)}
+                                  className={`min-h-[34px] inline-flex items-center justify-center gap-1.5 px-2 py-1.5 border rounded-sm font-semibold transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                                    isActive
+                                      ? 'bg-sovereign-blue border-sovereign-blue text-white'
+                                      : 'bg-canvas border-hairline text-navy-deep hover:bg-white'
+                                  }`}
+                                >
+                                  <Icon className="w-3.5 h-3.5 shrink-0" />
+                                  <span>{label}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <div className="space-y-2 bg-canvas border border-hairline rounded-sm p-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[11px] font-semibold text-navy-deep">
+                              Desplazamiento fino
+                            </span>
+                            <div
+                              className="inline-flex border border-hairline rounded-sm overflow-hidden bg-surface"
+                              role="group"
+                              aria-label="Precisión de desplazamiento"
+                            >
+                              {NUDGE_PRECISION_OPTIONS.map((stepOption, idx) => (
+                                <button
+                                  key={stepOption}
+                                  type="button"
+                                  aria-pressed={nudgeStep === stepOption}
+                                  onClick={() => setNudgeStep(stepOption)}
+                                  className={`px-2 py-1 text-[11px] font-mono font-semibold cursor-pointer ${
+                                    idx > 0 ? 'border-l border-hairline' : ''
+                                  } ${
+                                    nudgeStep === stepOption
+                                      ? 'bg-sovereign-blue text-white'
+                                      : 'text-ink-muted hover:text-navy-deep'
+                                  }`}
+                                >
+                                  {stepOption}%
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-4 gap-1.5">
+                            {(
+                              [
+                                {
+                                  dir: 'left',
+                                  label: 'Izquierda',
+                                  Icon: ArrowLeft,
+                                },
+                                {
+                                  dir: 'up',
+                                  label: 'Arriba',
+                                  Icon: ArrowUp,
+                                },
+                                {
+                                  dir: 'down',
+                                  label: 'Abajo',
+                                  Icon: ArrowDown,
+                                },
+                                {
+                                  dir: 'right',
+                                  label: 'Derecha',
+                                  Icon: ArrowRight,
+                                },
+                              ] as const
+                            ).map(({ dir, label, Icon }) => (
+                              <button
+                                key={dir}
+                                type="button"
+                                disabled={Boolean(selectedElement.locked)}
+                                onClick={() => handleNudgeSelectedElement(dir)}
+                                title={`Mover ${label.toLowerCase()} (${nudgeStep}%)`}
+                                aria-label={`Mover ${label.toLowerCase()} ${nudgeStep}%`}
+                                className="min-h-[34px] inline-flex items-center justify-center gap-1 px-2 py-1 border border-hairline rounded-sm bg-surface text-navy-deep font-semibold hover:bg-white cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                              >
+                                <Icon className="w-3.5 h-3.5 shrink-0" />
+                                <span className="sr-only sm:not-sr-only">{label}</span>
+                              </button>
+                            ))}
+                          </div>
+
+                          <p className="text-[10px] text-ink-muted">
+                            {selectedElement.locked
+                              ? 'Desbloquee el elemento para moverlo o alinearlo.'
+                              : 'También puede usar las flechas del teclado con el elemento seleccionado.'}
+                          </p>
+                        </div>
+
+                        <div className="border border-hairline rounded-sm bg-canvas">
+                          <button
+                            type="button"
+                            aria-expanded={showAdvancedPositioning}
+                            onClick={() =>
+                              setShowAdvancedPositioning((prev) => !prev)
+                            }
+                            className="w-full flex items-center justify-between gap-2 px-3 py-2 text-left text-xs font-semibold text-navy-deep hover:bg-white cursor-pointer"
+                          >
+                            <span className="inline-flex items-center gap-1.5">
+                              <Move className="w-3.5 h-3.5 text-sovereign-blue shrink-0" />
+                              <span>Posicionamiento avanzado</span>
+                            </span>
+                            <span className="inline-flex items-center gap-2 text-[10px] font-mono text-ink-muted">
+                              <span>
+                                X {selectedElement.x}% · Y {selectedElement.y}% ·{' '}
+                                {selectedElement.width}×{selectedElement.height}%
+                              </span>
+                              {showAdvancedPositioning ? (
+                                <ChevronUp className="w-3.5 h-3.5 text-navy-deep" />
+                              ) : (
+                                <ChevronDown className="w-3.5 h-3.5 text-navy-deep" />
+                              )}
+                            </span>
+                          </button>
+
+                          {showAdvancedPositioning && (
+                            <div className="border-t border-hairline p-3 bg-surface space-y-2.5">
+                              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                                <label className="space-y-1">
+                                  <span className="text-[11px] font-medium text-ink-muted block">
+                                    Posición X (%)
+                                  </span>
+                                  <input
+                                    type="number"
+                                    step={nudgeStep}
+                                    min={0}
+                                    max={selectedElementBounds.maxX}
+                                    disabled={Boolean(selectedElement.locked)}
+                                    value={selectedElement.x ?? 0}
+                                    onChange={(e) => {
+                                      if (e.target.value === '') return;
+                                      const parsed = Number(e.target.value);
+                                      if (!Number.isFinite(parsed)) return;
+                                      updateTemplateElement(
+                                        selectedElement.elementId,
+                                        setManualElementCoordinate(
+                                          selectedElement,
+                                          'x',
+                                          parsed,
+                                        ),
+                                      );
+                                    }}
+                                    className="w-full min-h-[34px] px-2 py-1 border border-hairline rounded-sm bg-canvas font-mono disabled:opacity-50"
+                                  />
+                                </label>
+                                <label className="space-y-1">
+                                  <span className="text-[11px] font-medium text-ink-muted block">
+                                    Posición Y (%)
+                                  </span>
+                                  <input
+                                    type="number"
+                                    step={nudgeStep}
+                                    min={0}
+                                    max={selectedElementBounds.maxY}
+                                    disabled={Boolean(selectedElement.locked)}
+                                    value={selectedElement.y ?? 0}
+                                    onChange={(e) => {
+                                      if (e.target.value === '') return;
+                                      const parsed = Number(e.target.value);
+                                      if (!Number.isFinite(parsed)) return;
+                                      updateTemplateElement(
+                                        selectedElement.elementId,
+                                        setManualElementCoordinate(
+                                          selectedElement,
+                                          'y',
+                                          parsed,
+                                        ),
+                                      );
+                                    }}
+                                    className="w-full min-h-[34px] px-2 py-1 border border-hairline rounded-sm bg-canvas font-mono disabled:opacity-50"
+                                  />
+                                </label>
+                                <label className="space-y-1">
+                                  <span className="text-[11px] font-medium text-ink-muted block">
+                                    Ancho (%)
+                                  </span>
+                                  <input
+                                    type="number"
+                                    step={0.5}
+                                    min={4}
+                                    max={100}
+                                    disabled={Boolean(selectedElement.locked)}
+                                    value={selectedElement.width ?? 20}
+                                    onChange={(e) => {
+                                      if (e.target.value === '') return;
+                                      const parsed = Number(e.target.value);
+                                      if (!Number.isFinite(parsed)) return;
+                                      if (parsed < 4) {
+                                        updateTemplateElement(selectedElement.elementId, {
+                                          width: Math.max(0, parsed),
+                                        });
+                                        return;
+                                      }
+                                      updateTemplateElement(
+                                        selectedElement.elementId,
+                                        setElementDimensionWithinPage(
+                                          selectedElement,
+                                          'width',
+                                          parsed,
+                                        ),
+                                      );
+                                    }}
+                                    onBlur={() =>
+                                      updateTemplateElement(
+                                        selectedElement.elementId,
+                                        setElementDimensionWithinPage(
+                                          selectedElement,
+                                          'width',
+                                          selectedElement.width,
+                                        ),
+                                      )
+                                    }
+                                    className="w-full min-h-[34px] px-2 py-1 border border-hairline rounded-sm bg-canvas font-mono disabled:opacity-50"
+                                  />
+                                </label>
+                                <label className="space-y-1">
+                                  <span className="text-[11px] font-medium text-ink-muted block">
+                                    Alto (%)
+                                  </span>
+                                  <input
+                                    type="number"
+                                    step={0.5}
+                                    min={3}
+                                    max={100}
+                                    disabled={Boolean(selectedElement.locked)}
+                                    value={selectedElement.height ?? 10}
+                                    onChange={(e) => {
+                                      if (e.target.value === '') return;
+                                      const parsed = Number(e.target.value);
+                                      if (!Number.isFinite(parsed)) return;
+                                      if (parsed < 3) {
+                                        updateTemplateElement(selectedElement.elementId, {
+                                          height: Math.max(0, parsed),
+                                        });
+                                        return;
+                                      }
+                                      updateTemplateElement(
+                                        selectedElement.elementId,
+                                        setElementDimensionWithinPage(
+                                          selectedElement,
+                                          'height',
+                                          parsed,
+                                        ),
+                                      );
+                                    }}
+                                    onBlur={() =>
+                                      updateTemplateElement(
+                                        selectedElement.elementId,
+                                        setElementDimensionWithinPage(
+                                          selectedElement,
+                                          'height',
+                                          selectedElement.height,
+                                        ),
+                                      )
+                                    }
+                                    className="w-full min-h-[34px] px-2 py-1 border border-hairline rounded-sm bg-canvas font-mono disabled:opacity-50"
+                                  />
+                                </label>
+                                <label className="space-y-1">
+                                  <span className="text-[11px] font-medium text-ink-muted block">
+                                    Capa Z
+                                  </span>
+                                  <input
+                                    type="number"
+                                    step={1}
+                                    min={1}
+                                    max={40}
+                                    value={selectedElement.zIndex ?? 2}
+                                    onChange={(e) =>
+                                      updateTemplateElement(selectedElement.elementId, {
+                                        zIndex: Math.max(
+                                          1,
+                                          Math.min(40, Number(e.target.value) || 1),
+                                        ),
+                                      })
+                                    }
+                                    className="w-full min-h-[34px] px-2 py-1 border border-hairline rounded-sm bg-canvas font-mono"
+                                  />
+                                </label>
+                              </div>
+                            </div>
+                          )}
                         </div>
                       </div>
                     </div>

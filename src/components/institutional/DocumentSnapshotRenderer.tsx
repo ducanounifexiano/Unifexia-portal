@@ -9,6 +9,7 @@ import {
   resolveFontOption,
   triggerBlobDownload,
 } from '../../lib/documentUtils/documentRenderer';
+import { clampElementPosition } from '../../lib/documentUtils/templatePositioning';
 import type {
   DocumentTemplateElement,
   DocumentTemplatePage,
@@ -208,9 +209,13 @@ export function DocumentSnapshotRenderer({
     const dyPct = ((e.clientY - drag.startClientY) / rect.height) * 100;
 
     if (drag.mode === 'move' && onMoveElement) {
-      const nextX = Math.max(0, Math.min(95, Math.round((drag.origX + dxPct) * 10) / 10));
-      const nextY = Math.max(0, Math.min(95, Math.round((drag.origY + dyPct) * 10) / 10));
-      onMoveElement(drag.elementId, nextX, nextY);
+      const clamped = clampElementPosition({
+        x: drag.origX + dxPct,
+        y: drag.origY + dyPct,
+        width: drag.origW,
+        height: drag.origH,
+      });
+      onMoveElement(drag.elementId, clamped.x, clamped.y);
     } else if (drag.mode === 'resize' && onResizeElement) {
       const nextW = Math.max(4, Math.min(100 - drag.origX, Math.round((drag.origW + dxPct) * 10) / 10));
       const nextH = Math.max(3, Math.min(100 - drag.origY, Math.round((drag.origH + dyPct) * 10) / 10));
